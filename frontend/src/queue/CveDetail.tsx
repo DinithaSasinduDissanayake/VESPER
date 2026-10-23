@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { ExposureSection } from '@/exposure/ExposureSection'
 import { useComponentCDetails } from '@/exposure/data'
 import { TimingSection } from '@/timing/TimingSection'
+import { TextExplanation } from './TextExplanation'
 import type { QueueItem } from './types'
 
 type CveDetailProps = {
@@ -126,6 +127,8 @@ function FactsView({ facts, candidate }: { facts: VulnerabilityFacts; candidate:
           <SignalCard title="EPSS" value={candidate.epss_score} note={candidate.epss_date ? `Snapshot: ${candidate.epss_date}` : 'Exploit prediction score'} />
         </div>
       </section>
+
+      {facts.description.trim() && <TextExplanation description={facts.description} />}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
