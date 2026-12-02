@@ -14,19 +14,20 @@ import {
   CardTitle,
 } from '@/components/ui/card'
 import { Separator } from '@/components/ui/separator'
-import { formatCvss, formatEpss, URGENCY_LEVELS, URGENCY_MIN, urgencyOf } from '@/lib/scoring'
+import { formatCvss, formatEpss, URGENCY_LEVELS, URGENCY_MIN, urgencyOf, type Urgency } from '@/lib/scoring'
 import { pages, type PageId } from '@/pages'
 
 type HomePageProps = {
   onNavigate: (page: PageId) => void
   onOpenCve: (cveId: string) => void
+  onOpenUrgency: (level: Urgency) => void
 }
 
 // Quick actions card: one button per function of the app.
 const quickActions: PageId[] = ['queue', 'sprint', 'analyse', 'timing', 'exposure', 'scores']
 const TOP_COUNT = 5
 
-export function HomePage({ onNavigate, onOpenCve }: HomePageProps) {
+export function HomePage({ onNavigate, onOpenCve, onOpenUrgency }: HomePageProps) {
   const [ranking, setRanking] = useState<PlannerRanking | null>(null)
   const [error, setError] = useState(false)
 
@@ -64,13 +65,15 @@ export function HomePage({ onNavigate, onOpenCve }: HomePageProps) {
 
       <section aria-label="CVEs by urgency" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         {URGENCY_LEVELS.map((level) => (
-          <Card key={level} size="sm">
-            <CardHeader>
-              <CardDescription><UrgencyBadge score={URGENCY_MIN[level] / 100} /></CardDescription>
-              <CardTitle className="text-2xl font-semibold tabular-nums">
-                {ranking ? bandCounts[level].toLocaleString() : '—'}
-              </CardTitle>
-            </CardHeader>
+          <Card key={level} size="sm" className="transition-colors hover:ring-primary/40">
+            <button type="button" onClick={() => onOpenUrgency(level)} className="w-full rounded-xl text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+              <CardHeader>
+                <CardDescription><UrgencyBadge score={URGENCY_MIN[level] / 100} /></CardDescription>
+                <CardTitle className="text-2xl font-semibold tabular-nums">
+                  {ranking ? bandCounts[level].toLocaleString() : '—'}
+                </CardTitle>
+              </CardHeader>
+            </button>
           </Card>
         ))}
       </section>

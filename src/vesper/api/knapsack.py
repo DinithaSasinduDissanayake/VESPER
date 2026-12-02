@@ -35,6 +35,7 @@ CveId = Annotated[str, StringConstraints(pattern=r"^CVE-[0-9]{4}-[0-9]{4,}$")]
 MAX_DYNAMIC_PROGRAMMING_STATES = 25_000_000
 SUMMARY_MAX_CHARS = 140
 MAX_AFFECTED_PAIRS = 3
+PARQUET_IN_FILTER_LIMIT = 2_000
 logger = logging.getLogger(__name__)
 
 
@@ -294,15 +295,17 @@ def _ranking_context(
 ) -> dict[str, tuple[str | None, list[tuple[str, str]]]]:
     """Summary and first affected pairs per ranked CVE; re-read only when inputs change."""
 
-    frame = pd.read_parquet(
-        path,
-        columns=["cve_id", "description", "affected"],
-        filters=[("cve_id", "in", sorted(cve_ids))],
-    )
+    read_kwargs: dict[str, object] = {"columns": ["cve_id", "description", "affected"]}
+    if len(cve_ids) <= PARQUET_IN_FILTER_LIMIT:
+        read_kwargs["filters"] = [("cve_id", "in", sorted(cve_ids))]
+    frame = pd.read_parquet(path, **read_kwargs)
     context = {}
     for cve_id, description, affected in frame.itertuples(index=False, name=None):
+        cve_key = str(cve_id)
+        if cve_key not in cve_ids:
+            continue
         pairs = list(dict.fromkeys(_affected_pairs(affected)))
-        context[str(cve_id)] = (_summarize(description), pairs[:MAX_AFFECTED_PAIRS])
+        context[cve_key] = (_summarize(description), pairs[:MAX_AFFECTED_PAIRS])
     return context
 
 

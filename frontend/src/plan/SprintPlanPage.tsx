@@ -100,7 +100,7 @@ export function SprintPlanPage() {
   useEffect(() => {
     const controller = new AbortController()
     setRankingLoading(true)
-    getPlannerRanking(controller.signal)
+    getPlannerRanking(controller.signal, { forceRefresh: reloadKey > 0 })
       .then((response) => {
         setRanking(response)
         setPlan(null)

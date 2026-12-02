@@ -137,8 +137,50 @@ export async function getQueue(): Promise<QueueItem[]> {
 
 // Component D ranking and patch-plan endpoints live here with the queue data
 // access functions, so pages do not make direct network requests.
-export function getPlannerRanking(signal?: AbortSignal): Promise<PlannerRanking> {
-  return requestJson<PlannerRanking>('/api/d-fusion/ranking', { signal })
+let cachedRanking: PlannerRanking | null = null
+let inFlightRanking: Promise<PlannerRanking> | null = null
+
+// Component D ranking and patch-plan endpoints live here with the queue data
+// access functions, so pages do not make direct network requests.
+export function getPlannerRanking(
+  signal?: AbortSignal,
+  options?: { forceRefresh?: boolean },
+): Promise<PlannerRanking> {
+  if (options?.forceRefresh) {
+    cachedRanking = null
+    inFlightRanking = null
+  }
+  if (cachedRanking) return Promise.resolve(cachedRanking)
+  if (!inFlightRanking) {
+    const request = requestJson<PlannerRanking>('/api/d-fusion/ranking')
+      .then((data) => {
+        cachedRanking = data
+        return data
+      })
+      .finally(() => {
+        if (inFlightRanking === request) inFlightRanking = null
+      })
+    inFlightRanking = request
+  }
+  if (!signal) return inFlightRanking
+  return new Promise<PlannerRanking>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    inFlightRanking!.then(
+      (data) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(data)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
 }
 
 export function getCveDetails(cveId: string, signal?: AbortSignal): Promise<VulnerabilityFacts> {

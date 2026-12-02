@@ -5,6 +5,8 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
+import { UrgencyBadge } from '@/components/UrgencyBadge'
+import { displayScore } from '@/lib/scoring'
 
 // Plain words for each gate reason (text_gate.py and score.py).
 const reasonText: Record<string, { title: string; detail: string }> = {
@@ -72,21 +74,26 @@ export function ScoreResult({ result }: { result: TextScore }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Ranking score</CardTitle>
-        <CardDescription>
-          Ranking score, not a probability. Higher = more likely to enter CISA KEV within {result.horizon_days}{' '}
-          days.
-        </CardDescription>
+        <CardTitle>Text signal score</CardTitle>
+        <CardDescription>Ranking score (0–100), not a probability. Higher = more likely to enter CISA KEV within {result.horizon_days} days.</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        <p className="text-5xl font-semibold tracking-tight tabular-nums">{result.ranking_score.toFixed(2)}</p>
+        <div className="flex items-baseline justify-between gap-3">
+          <p className="flex items-baseline gap-2">
+            <span className="text-5xl font-semibold tracking-tight tabular-nums">
+              {displayScore(result.ranking_score)}
+            </span>
+            <span className="text-muted-foreground">/ 100</span>
+          </p>
+          <UrgencyBadge score={result.ranking_score} />
+        </div>
         <Progress
           value={result.ranking_score * 100}
-          aria-label="Ranking score"
+          aria-label={`Text signal score ${displayScore(result.ranking_score)} out of 100`}
           className="h-2 *:data-[slot=progress-indicator]:bg-stream-text"
         />
         <p className="text-sm text-muted-foreground">
-          0.5 is a typical CVE (the middle of held-out training scores). Use it to compare and sort CVEs.
+          50 is a typical CVE (the middle of held-out training scores). Use it to compare and sort CVEs.
         </p>
         {result.reason === 'uncertain_scope_retained' && (
           <p className="text-sm text-muted-foreground">

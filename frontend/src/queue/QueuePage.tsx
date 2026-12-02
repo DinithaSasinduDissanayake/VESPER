@@ -66,7 +66,7 @@ function RankingRows({ candidates, onSelect }: { candidates: PlannerCandidate[];
       </TableHeader>
       <TableBody>
         {candidates.map((candidate) => (
-          <TableRow key={candidate.cve_id}>
+          <TableRow key={candidate.cve_id} className="cursor-pointer" onClick={() => onSelect(candidate.cve_id)}>
             <TableCell className="tabular-nums text-muted-foreground">{candidate.model_rank}</TableCell>
             <TableCell><PriorityScore score={candidate.risk_score} /></TableCell>
             {/* w-full with max-w-0 lets the one-line summary truncate instead of widening the table. */}
@@ -76,7 +76,7 @@ function RankingRows({ candidates, onSelect }: { candidates: PlannerCandidate[];
                   <button
                     type="button"
                     className="rounded-sm font-mono font-medium underline decoration-muted-foreground/40 underline-offset-4 outline-none hover:decoration-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
-                    onClick={() => onSelect(candidate.cve_id)}
+                    onClick={(event) => { event.stopPropagation(); onSelect(candidate.cve_id) }}
                     aria-label={`Open details for ${candidate.cve_id}`}
                   >
                     {candidate.cve_id}
@@ -99,11 +99,11 @@ function RankingRows({ candidates, onSelect }: { candidates: PlannerCandidate[];
 }
 
 // initialCveId opens that CVE's detail straight away (used by the Home top list).
-export function QueuePage({ initialCveId = null }: { initialCveId?: string | null } = {}) {
+export function QueuePage({ initialCveId = null, initialUrgency = 'All' }: { initialCveId?: string | null; initialUrgency?: UrgencyFilter } = {}) {
   const [ranking, setRanking] = useState<PlannerRanking | null>(null)
   const [selectedCveId, setSelectedCveId] = useState<string | null>(initialCveId)
   const [search, setSearch] = useState('')
-  const [urgency, setUrgency] = useState<UrgencyFilter>('All')
+  const [urgency, setUrgency] = useState<UrgencyFilter>(initialUrgency)
   const [page, setPage] = useState(0)
   const [loading, setLoading] = useState(true)
   const [downloading, setDownloading] = useState(false)

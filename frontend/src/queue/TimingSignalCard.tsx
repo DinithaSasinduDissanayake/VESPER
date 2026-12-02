@@ -53,10 +53,13 @@ function Estimate({ result }: { result: CveCheck }) {
   }
   return (
     <div className="flex flex-col gap-3">
-      <p className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm text-muted-foreground">Live timing urgency</span>
         <LevelBadge level={estimate.band} />
-      </p>
+        <span className="text-xs text-muted-foreground">
+          Riskier than {Math.round(estimate.percentile * 100)}% of eligible CVEs
+        </span>
+      </div>
       <dl className="grid grid-cols-3 gap-2">
         {(['30', '90', '365'] as const).map((days) => (
           <div key={days} className="rounded-lg bg-muted/50 p-3">
@@ -65,7 +68,7 @@ function Estimate({ result }: { result: CveCheck }) {
           </div>
         ))}
       </dl>
-      <p className="text-xs text-muted-foreground">Model estimate of a CISA KEV listing, counted from publication.</p>
+      <p className="text-xs text-muted-foreground">Model estimate of a CISA KEV listing from publication. Because KEV listings are rare overall, even a ~1% estimate ranks near the top.</p>
       {estimate.drivers.length > 0 && (
         <div className="flex flex-col gap-1">
           <p className="text-sm font-medium">Top drivers</p>

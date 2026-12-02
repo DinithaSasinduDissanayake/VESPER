@@ -11,6 +11,8 @@ import { SprintPlanPage } from '@/plan/SprintPlanPage'
 import { QueuePage } from '@/queue/QueuePage'
 import { ScoresPage } from '@/scores/ScoresPage'
 import { TimingPage } from '@/timing/TimingPage'
+import { type Urgency } from '@/lib/scoring'
+import { type UrgencyFilter } from '@/queue/filter'
 
 // The component that draws each page.
 const pageComponents: Record<Exclude<PageId, 'home'>, ComponentType> = {
@@ -75,15 +77,19 @@ function App() {
   const PageComponent = activeId === 'home' ? null : pageComponents[activeId]
   // CVE to open when the queue is reached from the Home top list.
   const [openCveId, setOpenCveId] = useState<string | null>(null)
+  const [initialUrgency, setInitialUrgency] = useState<UrgencyFilter>('All')
   // Sidebar links and the logo all just switch the page.
   const goTo = (id: PageId) => {
     setOpenCveId(null)
+    setInitialUrgency('All')
     setActiveId(id)
   }
   const openCve = (cveId: string) => {
     setOpenCveId(cveId)
+    setInitialUrgency('All')
     setActiveId('queue')
   }
+  const openUrgency = (level: Urgency) => { setOpenCveId(null); setInitialUrgency(level); setActiveId('queue') }
   // Load the text model on the backend while the user is still on another page.
   useEffect(warmUpTextModel, [])
 
@@ -134,9 +140,9 @@ function App() {
         <main className="min-w-0 flex-1 p-4 text-base sm:p-6 lg:p-8">
           <PageErrorBoundary key={activeId}>
             {activeId === 'home' ? (
-              <HomePage key={activeId} onNavigate={goTo} onOpenCve={openCve} />
+              <HomePage key={activeId} onNavigate={goTo} onOpenCve={openCve} onOpenUrgency={openUrgency} />
             ) : activeId === 'queue' ? (
-              <QueuePage key={activeId} initialCveId={openCveId} />
+              <QueuePage key={activeId} initialCveId={openCveId} initialUrgency={initialUrgency} />
             ) : (
               PageComponent && <PageComponent key={activeId} />
             )}
