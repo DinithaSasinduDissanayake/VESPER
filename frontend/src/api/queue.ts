@@ -31,6 +31,9 @@ export type PlannerCandidate = {
   data_as_of: string | null
   ranking_model: string | null
   model_selection_status: string | null
+  // Added from the local NVD parquet when it exists; older backends omit them.
+  summary?: string | null
+  affected?: [vendor: string, product: string][]
 }
 
 export type PlannerRanking = {

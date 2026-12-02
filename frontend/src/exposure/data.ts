@@ -11,7 +11,7 @@ function evidence<T>(status: Evidence<T>['status'], values: T[], reason: string 
   if ((status === 'unavailable' || status === 'not_evaluated') && values.length === 0 && reason) {
     return { status, values: [], reason }
   }
-  throw new Error('Component C returned inconsistent relationship evidence.')
+  throw new Error('The structural service returned inconsistent relationship evidence.')
 }
 
 export function mapComponentCDetails(response: ComponentCResponse): StructuralDetails {
@@ -21,7 +21,7 @@ export function mapComponentCDetails(response: ComponentCResponse): StructuralDe
     || response.score_kind !== 'ranking_score'
     || (available ? response.structural_score === null || response.raw_pagerank === null : response.structural_score !== null || response.raw_pagerank !== null || !response.score_reason)
     || (response.degree !== null && (!Number.isInteger(response.degree) || response.degree < 0))) {
-    throw new Error('Component C returned invalid structural values or availability.')
+    throw new Error('The structural service returned invalid values or availability.')
   }
   const comparisonAvailable = response.comparison_status === 'available'
   const structural = response.pagerank_comparison_percentile
@@ -30,7 +30,7 @@ export function mapComponentCDetails(response: ComponentCResponse): StructuralDe
   if (comparisonAvailable
     ? structural === null || cvss === null || difference === null || !Number.isFinite(difference) || Math.abs(structural - cvss - difference) > 1e-12
     : structural !== null || cvss !== null || difference !== null) {
-    throw new Error('Component C returned inconsistent comparison values.')
+    throw new Error('The structural service returned inconsistent comparison values.')
   }
   const source = response.provenance
   return {
@@ -73,7 +73,7 @@ export async function requestComponentCDetails(
   try {
     const response = await getComponentCDetails(cveId, signal)
     if (signal.aborted) return
-    if (response.cve_id !== cveId) throw new Error('Component C returned a different CVE.')
+    if (response.cve_id !== cveId) throw new Error('The structural service returned a different CVE.')
     publish({ state: 'loaded', data: mapComponentCDetails(response) })
   } catch (error) {
     if (!signal.aborted) publish({ state: 'error', message: error instanceof Error ? error.message : 'Could not load structural relationships.' })

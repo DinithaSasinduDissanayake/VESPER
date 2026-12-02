@@ -1,6 +1,7 @@
 import {
   CalendarDays,
-  CirclePlus,
+  CircleQuestionMark,
+  FileSearch,
   House,
   ListChecks,
   Radar,
@@ -30,7 +31,7 @@ export const pages: Record<PageId, Page> = {
     icon: Timer,
   },
   exposure: {
-    title: 'Structural Relationships',
+    title: 'Structural lookup',
     icon: Radar,
   },
   sprint: {
@@ -38,13 +39,17 @@ export const pages: Record<PageId, Page> = {
     icon: CalendarDays,
   },
   analyse: {
-    title: 'Analyse a new CVE',
-    icon: CirclePlus,
+    title: 'Analyse a CVE',
+    icon: FileSearch,
   },
   scores: {
     title: 'How scores work',
+    icon: CircleQuestionMark,
   },
 }
 
-// Order of the items in the main sidebar menu.
-export const mainNav: PageId[] = ['home', 'queue', 'timing', 'exposure', 'sprint', 'analyse']
+// The main sidebar menu, in order. "How scores work" sits in the sidebar footer.
+export const navGroups: { label: string; pages: PageId[] }[] = [
+  { label: 'Triage & Planning', pages: ['home', 'queue', 'sprint'] },
+  { label: 'Analysis Tools', pages: ['analyse', 'timing', 'exposure'] },
+]

@@ -1,36 +1,23 @@
+// One CVE with all four signals: summary first, evidence next, provenance last.
 import { useEffect, useState } from 'react'
-import { ArrowLeft, ExternalLink, ShieldAlert } from 'lucide-react'
+import { ArrowLeft, ChevronDown, CircleCheck, ExternalLink, ShieldAlert } from 'lucide-react'
 import { getCveDetails, type PlannerCandidate, type VulnerabilityFacts } from '@/api/queue'
+import { PriorityBar } from '@/components/PriorityScore'
+import { UrgencyBadge } from '@/components/UrgencyBadge'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { ExposureSection } from '@/exposure/ExposureSection'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { useComponentCDetails } from '@/exposure/data'
-import { TimingSection } from '@/timing/TimingSection'
-import type { QueueItem } from './types'
+import { ExposureSection } from '@/exposure/ExposureSection'
+import { displayScore, formatCvss, formatEpss, formatScore, plainMessage, priorityReasons, PROVISIONAL_TEXT, signalValue } from '@/lib/scoring'
+import { TextSignalCard } from './TextSignalCard'
+import { TimingSignalCard } from './TimingSignalCard'
 
 type CveDetailProps = {
   candidate: PlannerCandidate
   onBack: () => void
-}
-
-// TimingSection reads a queue row; build one from the planner row and NVD facts.
-function timingItem(facts: VulnerabilityFacts, candidate: PlannerCandidate): QueueItem {
-  return {
-    vulnerability: {
-      cve_id: candidate.cve_id,
-      description: facts.description,
-      cvss_base_score: facts.cvss_base_score,
-      affected: facts.affected,
-    },
-    epss: candidate.epss_score,
-    scores: [],
-  }
-}
-
-function displayScore(value: number | null, digits = 3) {
-  return value === null ? 'Unavailable' : value.toFixed(digits)
 }
 
 // NVD text often carries hard line breaks and runs of blank lines; keep paragraph
@@ -45,44 +32,63 @@ function descriptionParagraphs(description: string) {
 
 function formatDate(value: string) {
   const parsed = new Date(value)
-  return Number.isNaN(parsed.valueOf()) ? value : parsed.toLocaleString()
+  return Number.isNaN(parsed.valueOf()) ? value : parsed.toLocaleDateString()
 }
 
-function SignalCard({ title, value, status, reason, note, digits = 3 }: {
-  title: string
-  value: number | null
-  digits?: number
-  status?: string | null
-  reason?: string | null
-  note?: string
-}) {
+function RiskSummary({ candidate }: { candidate: PlannerCandidate }) {
   return (
     <Card>
       <CardHeader>
-        <CardDescription>{title}</CardDescription>
-        <CardTitle className="text-2xl font-semibold tabular-nums">
-          {displayScore(value, digits)}
+        <CardDescription>Executive risk summary</CardDescription>
+        <CardTitle>
+          <h2 className="font-mono text-2xl font-semibold tracking-tight">{candidate.cve_id}</h2>
         </CardTitle>
       </CardHeader>
-      <CardContent className="flex flex-col gap-1 text-muted-foreground">
-        {status && <p>Status: <span className="font-medium text-foreground">{status.replaceAll('_', ' ')}</span></p>}
-        {reason && <p>{reason}</p>}
-        {note && <p>{note}</p>}
+      <CardContent className="grid gap-6 md:grid-cols-[16rem_minmax(0,1fr)]">
+        <div className="flex flex-col gap-2">
+          <p className="text-sm text-muted-foreground">Composite priority</p>
+          <p className="flex items-baseline gap-2">
+            <span className="text-5xl font-semibold tracking-tight tabular-nums">{displayScore(candidate.risk_score)}</span>
+            <span className="text-muted-foreground">/ 100</span>
+          </p>
+          <PriorityBar score={candidate.risk_score} className="h-1.5" />
+          <div className="flex flex-wrap gap-2">
+            <UrgencyBadge score={candidate.risk_score} />
+            <Badge variant="outline">Rank #{candidate.model_rank}</Badge>
+            <Badge variant="outline" title={PROVISIONAL_TEXT}>Provisional</Badge>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="secondary">CVSS {formatCvss(candidate.cvss_base_score)}</Badge>
+            <Badge variant="secondary">EPSS {formatEpss(candidate.epss_score)}</Badge>
+          </div>
+        </div>
+        <div className="flex flex-col gap-2">
+          <h3 className="font-medium">Why this CVE is prioritized</h3>
+          <ul className="flex flex-col gap-2">
+            {priorityReasons(candidate).map((reason) => (
+              <li key={reason} className="flex items-start gap-2">
+                <CircleCheck aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" />
+                <span>{reason}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
       </CardContent>
     </Card>
   )
 }
 
-function FactsView({ facts, candidate }: { facts: VulnerabilityFacts; candidate: PlannerCandidate }) {
+function FactsView({ facts }: { facts: VulnerabilityFacts }) {
   return (
-    <div className="flex flex-col gap-5">
+    <>
       <Card>
         <CardHeader>
           <CardTitle>Description</CardTitle>
+          <CardDescription>Published {formatDate(facts.published_at)}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col items-start gap-2">
           {descriptionParagraphs(facts.description).map((paragraph, index) => (
-            <p key={index} className="max-w-[80ch] text-base leading-7">{paragraph}</p>
+            <p key={index} className="max-w-[80ch] text-base leading-7 break-words">{paragraph}</p>
           ))}
           <Button variant="link" className="px-0" asChild>
             <a
@@ -95,37 +101,6 @@ function FactsView({ facts, candidate }: { facts: VulnerabilityFacts; candidate:
           </Button>
         </CardContent>
       </Card>
-
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        {[
-          ['Published', facts.published_at],
-          ['NVD last modified', facts.last_modified_at],
-          ['NVD status', facts.nvd_status || 'Not provided'],
-          ['Local NVD snapshot', facts.snapshot_date],
-        ].map(([label, value]) => (
-          <Card key={label} size="sm">
-            <CardHeader>
-              <CardDescription>{label}</CardDescription>
-              <CardTitle className="break-words">{label.includes('status') ? value : formatDate(value)}</CardTitle>
-            </CardHeader>
-          </Card>
-        ))}
-      </div>
-
-      <section className="flex flex-col gap-3">
-        <div className="flex flex-col gap-1">
-          <h3 className="text-lg font-medium">Risk and evidence signals</h3>
-          <p className="text-sm text-muted-foreground">Model ranking values come from the current Component D ranking; CVE facts come from the local NVD snapshot.</p>
-        </div>
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-          <SignalCard title="Provisional risk score · rank" value={candidate.risk_score} note={`Rank ${candidate.model_rank} · ${candidate.signals_used ?? '—'} of 5 signals used`} />
-          <SignalCard title="Text signal (A)" value={candidate.score_a} status={candidate.status_a} reason={candidate.reason_a} />
-          <SignalCard title="Exploit timing (B)" value={candidate.score_b} status={candidate.status_b} reason={candidate.reason_b} />
-          <SignalCard title="Structural signal · ranking input" value={candidate.status_c && candidate.status_c !== 'available' ? null : candidate.score_c} status={candidate.status_c} reason={candidate.reason_c} note="Preserved from D's ranking. Source model version is not exposed by this ranking API; see the artifact-backed panel separately." />
-          <SignalCard title={`CVSS${facts.cvss_version ? ` ${facts.cvss_version}` : ''}`} value={facts.cvss_base_score} digits={1} note={facts.cvss_vector ? `Vector: ${facts.cvss_vector}` : 'CVSS vector unavailable'} />
-          <SignalCard title="EPSS" value={candidate.epss_score} note={candidate.epss_date ? `Snapshot: ${candidate.epss_date}` : 'Exploit prediction score'} />
-        </div>
-      </section>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
@@ -158,32 +133,52 @@ function FactsView({ facts, candidate }: { facts: VulnerabilityFacts; candidate:
             )) : <p className="text-sm text-muted-foreground">No CWE identifiers are recorded.</p>}
           </CardContent>
         </Card>
-
-        <div className="min-w-0 empty:hidden lg:col-span-2">
-          <TimingSection item={timingItem(facts, candidate)} />
-        </div>
       </div>
+    </>
+  )
+}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Ranking provenance</CardTitle>
-          <CardDescription>The provisional composite and its source snapshots.</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
-          {[
-            ['Text (A) score file date', candidate.snapshot_date_a],
-            ['Timing snapshot', candidate.snapshot_date_b],
-            ['Structural signal snapshot', candidate.snapshot_date_c],
-            ['Baseline snapshot', candidate.baseline_snapshot_date],
-          ].map(([label, value]) => (
-            <div key={label} className="flex flex-col gap-1">
-              <p className="text-muted-foreground">{label}</p>
-              <p className="font-medium">{value ?? 'Unavailable'}</p>
+function ProvenanceDetails({ candidate, facts }: { candidate: PlannerCandidate; facts: VulnerabilityFacts | null }) {
+  const rows: [string, string | null | undefined][] = [
+    ['Composite priority (raw 0–1)', candidate.risk_score.toFixed(3)],
+    ['Signals used', candidate.signals_used === null ? null : `${candidate.signals_used} of 5`],
+    ['Ranking method', candidate.ranking_model],
+    ['Ranking status', candidate.model_selection_status?.replaceAll('_', ' ')],
+    ['Ranking data as of', candidate.data_as_of],
+    ['Text signal score file date', candidate.snapshot_date_a],
+    ['Exploit timing snapshot', candidate.snapshot_date_b],
+    ['Structural relationships snapshot', candidate.snapshot_date_c],
+    ['CVSS baseline snapshot', candidate.baseline_snapshot_date],
+    ['EPSS date', candidate.epss_date],
+    ['CVSS version', facts?.cvss_version],
+    ['CVSS vector', facts?.cvss_vector],
+    ['NVD status', facts?.nvd_status],
+    ['NVD last modified', facts && formatDate(facts.last_modified_at)],
+    ['Local NVD snapshot', facts && formatDate(facts.snapshot_date)],
+  ]
+  return (
+    <Collapsible className="rounded-xl border bg-card p-3">
+      <CollapsibleTrigger asChild>
+        <Button variant="ghost" className="group/prov w-full justify-start">
+          <ChevronDown data-icon="inline-start" className="transition-transform group-data-[state=closed]/prov:-rotate-90" />
+          Model &amp; provenance details
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="flex flex-col gap-4 px-3 pt-3 pb-1 text-sm">
+        <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {rows.map(([label, value]) => (
+            <div key={label} className="min-w-0">
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd className="font-medium break-all">{value || 'Unavailable'}</dd>
             </div>
           ))}
-        </CardContent>
-      </Card>
-    </div>
+        </dl>
+        <div className="flex max-w-[80ch] flex-col gap-2 text-muted-foreground">
+          <p>{PROVISIONAL_TEXT}</p>
+          <p>CVE facts come from the local NVD snapshot. Live text and timing results are computed now. The structural panel uses its own saved snapshot, which may differ from the one behind the ranking value.</p>
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   )
 }
 
@@ -211,23 +206,15 @@ export function CveDetail({ candidate, onBack }: CveDetailProps) {
     return () => controller.abort()
   }, [candidate.cve_id])
 
+  const structuralValue = signalValue(candidate.score_c, candidate.status_c)
+
   return (
-    <div className="flex flex-col gap-5">
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-5">
       <Button variant="outline" className="self-start" onClick={onBack}>
         <ArrowLeft data-icon="inline-start" /> Back to priority queue
       </Button>
 
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex flex-col gap-1">
-          <p className="text-sm text-muted-foreground">Vulnerability record</p>
-          <h2 className="font-mono text-2xl font-semibold tracking-tight">{candidate.cve_id}</h2>
-          <p className="text-muted-foreground">Details from the local NVD snapshot and current Component D ranking.</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Badge variant="outline">Rank #{candidate.model_rank}</Badge>
-          <Badge className="tabular-nums">Risk {candidate.risk_score.toFixed(3)}</Badge>
-        </div>
-      </div>
+      <RiskSummary candidate={candidate} />
 
       {loading ? (
         <Card role="status">
@@ -238,15 +225,30 @@ export function CveDetail({ candidate, onBack }: CveDetailProps) {
           <ShieldAlert />
           <AlertTitle>NVD details could not be loaded.</AlertTitle>
           <AlertDescription>
-            <p>{error}</p>
+            <p>{plainMessage(error)}</p>
             <p>The ranking row is real; descriptive details require the local processed NVD file at data/processed/vulnerabilities.parquet.</p>
           </AlertDescription>
         </Alert>
       ) : facts ? (
-        <FactsView facts={facts} candidate={candidate} />
+        <FactsView facts={facts} />
       ) : null}
-      <p className="text-xs text-muted-foreground">The structural panel uses its own declared artifact snapshot. The ranking input above may refer to a different source snapshot.</p>
-      <ExposureSection key={candidate.cve_id} resource={structural} />
+
+      <div className="grid items-start gap-4 lg:grid-cols-2">
+        <TextSignalCard candidate={candidate} description={facts?.description ?? null} />
+        <TimingSignalCard candidate={candidate} facts={facts} />
+      </div>
+
+      <ExposureSection
+        key={candidate.cve_id}
+        resource={structural}
+        headerNote={
+          <Badge variant="outline" title={candidate.reason_c ?? 'Structural relationships value used in the current ranking'}>
+            Ranking value {formatScore(structuralValue)}{structuralValue === null ? '' : ' / 100'}
+          </Badge>
+        }
+      />
+
+      <ProvenanceDetails candidate={candidate} facts={facts} />
     </div>
   )
 }

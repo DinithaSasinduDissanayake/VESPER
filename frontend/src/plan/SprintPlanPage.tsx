@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowDownToLine, RefreshCw, ShieldAlert } from 'lucide-react'
+import { ArrowDownToLine, ChevronDown, RefreshCw } from 'lucide-react'
 import {
   createPlannerPlan,
   downloadPlannerRanking,
@@ -11,10 +11,13 @@ import {
   type PlannerRanking,
   type PlannerResponse,
 } from '@/api/queue'
+import { PriorityScore } from '@/components/PriorityScore'
+import { ProvisionalNote } from '@/components/ProvisionalNote'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
@@ -26,6 +29,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { formatCvss, formatEpss, formatScore, plainMessage, signalValue } from '@/lib/scoring'
 
 const PAGE_SIZE = 20
 type View = 'ranking' | 'plan'
@@ -68,10 +72,6 @@ function downloadPlanCsv(plan: PlannerResponse) {
     new Blob([[columns.map(quote).join(','), ...rows].join('\r\n')], { type: 'text/csv;charset=utf-8' }),
     `vesper_${plan.planning_period}_patch_plan.csv`,
   )
-}
-
-function displayValue(value: number | null | undefined, digits = 3) {
-  return value == null ? '—' : value.toFixed(digits)
 }
 
 // The /knapsack response carries only the planning fields, so fill the signal
@@ -186,11 +186,11 @@ export function SprintPlanPage() {
     <div className="mx-auto flex w-full max-w-7xl flex-col gap-5">
       <header className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div className="flex flex-col gap-1">
-          <p className="text-muted-foreground">Fusion · Risk ranking and patch planning</p>
           <h2 className="text-2xl font-semibold tracking-tight">Sprint planner</h2>
           <p className="max-w-3xl text-base text-muted-foreground">
-            Review the provisional five-signal ranking, then schedule patches within the team’s daily capacity.
+            Review the priority ranking, then schedule patches within the team’s daily capacity.
           </p>
+          {ranking && <ProvisionalNote synthetic={ranking.synthetic} />}
         </div>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" onClick={reloadRanking} disabled={rankingLoading || planning}>
@@ -209,19 +209,10 @@ export function SprintPlanPage() {
         </div>
       </header>
 
-      {ranking && (ranking.synthetic || ranking.model_selection_status?.includes('provisional')) && (
-        <Alert role="status">
-          <ShieldAlert aria-hidden="true" />
-          <AlertTitle>Provisional composite ranking.</AlertTitle>
-          <AlertDescription>
-            This is a normalized equal-weight score, not a trained or validated model prediction. Component snapshots are mixed-date; patch effort is estimated from CVSS severity.
-          </AlertDescription>
-        </Alert>
-      )}
       {error && (
         <Alert variant="destructive">
           <AlertTitle>Planner request failed.</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
+          <AlertDescription>{plainMessage(error)}</AlertDescription>
         </Alert>
       )}
 
@@ -230,19 +221,26 @@ export function SprintPlanPage() {
           <Card>
             <CardHeader>
               <CardTitle>Ranking input</CardTitle>
-              <CardDescription>Loaded by FastAPI from the current Component D output.</CardDescription>
+              <CardDescription>The current priority ranking from the backend.</CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-2">
               {rankingLoading ? <p role="status" className="text-sm text-muted-foreground">Loading ranking…</p> : ranking ? (
                 <>
-                  <p className="break-all font-medium">{ranking.ranking_file}</p>
-                  <p className="text-sm text-muted-foreground">
-                    {ranking.count.toLocaleString()} CVEs · {ranking.ranking_model ?? 'method unspecified'}
-                  </p>
+                  <p className="font-medium">{ranking.count.toLocaleString()} ranked CVEs</p>
                   <p className="text-sm text-muted-foreground">As of {source?.data_as_of ?? '—'}</p>
-                  <p className="text-sm text-muted-foreground">
-                    Text {source?.snapshot_date_a ?? '—'} · Timing {source?.snapshot_date_b ?? '—'} · Structural {source?.snapshot_date_c ?? '—'} · CVSS {source?.baseline_snapshot_date ?? '—'} · EPSS {source?.epss_date ?? '—'}
-                  </p>
+                  <Collapsible className="flex flex-col items-start gap-2 text-sm">
+                    <CollapsibleTrigger asChild>
+                      <Button variant="ghost" size="sm" className="group/input -ml-2">
+                        <ChevronDown data-icon="inline-start" className="transition-transform group-data-[state=closed]/input:-rotate-90" />
+                        Model &amp; provenance details
+                      </Button>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="flex flex-col gap-1 text-muted-foreground">
+                      <p className="break-all">File: {ranking.ranking_file}</p>
+                      <p className="break-all">Method: {ranking.ranking_model ?? 'unspecified'}</p>
+                      <p>Text {source?.snapshot_date_a ?? '—'} · Timing {source?.snapshot_date_b ?? '—'} · Structural {source?.snapshot_date_c ?? '—'} · CVSS {source?.baseline_snapshot_date ?? '—'} · EPSS {source?.epss_date ?? '—'}</p>
+                    </CollapsibleContent>
+                  </Collapsible>
                 </>
               ) : <p className="text-sm text-muted-foreground">Ranking unavailable. Check FastAPI and its configured ranking CSV.</p>}
             </CardContent>
@@ -271,7 +269,7 @@ export function SprintPlanPage() {
               <div className="rounded-lg bg-muted p-3">
                 Daily capacity <strong>{(patchers * hoursPerPatcher).toLocaleString()} person-hours</strong>
               </div>
-              <p className="text-sm text-muted-foreground">Current plan value is risk score × business criticality (defaults to 1). CVSS severity tier provides a labeled effort estimate; it is not measured patch time.</p>
+              <p className="text-sm text-muted-foreground">Plan value is Composite priority × business criticality (defaults to 1). CVSS severity tier provides a labeled effort estimate; it is not measured patch time.</p>
               <div className="flex flex-col gap-2">
                 <Button onClick={() => buildPlan('day')} disabled={!ranking || rankingLoading || planning}>{planning ? 'Planning…' : 'Build daily plan'}</Button>
                 <Button variant="secondary" onClick={() => buildPlan('week')} disabled={!ranking || rankingLoading || planning}>Build weekly plan</Button>
@@ -284,10 +282,10 @@ export function SprintPlanPage() {
         <Card className="min-w-0">
           <CardHeader className="gap-3 sm:flex-row sm:items-end sm:justify-between">
             <div className="flex flex-col gap-1">
-              <CardTitle>{view === 'ranking' ? 'Risk ranking' : `${plan?.planning_period ?? ''} patch plan`}</CardTitle>
+              <CardTitle>{view === 'ranking' ? 'Priority ranking' : `${plan?.planning_period ?? ''} patch plan`}</CardTitle>
               <CardDescription>
                 {view === 'ranking'
-                  ? 'Sorted by provisional composite score, highest first. Missing signals are excluded from each row’s mean.'
+                  ? 'Highest Composite priority first. Scores are 0–100; missing signals are left out.'
                   : plan
                     ? `${selectedCount} scheduled, ${plan.deferred.length} deferred · ${periodLabel} starting ${plan.start_date}`
                     : 'Build a plan to see scheduled and deferred CVEs.'}
@@ -335,10 +333,10 @@ export function SprintPlanPage() {
                 <Table className="[&_td]:py-2.5">
                   <TableHeader><TableRow>
                     {view === 'plan' && <TableHead>Status / date</TableHead>}
-                    <TableHead>Risk rank</TableHead><TableHead>CVE</TableHead>
-                    <TableHead className="text-right">Composite</TableHead>
-                    <TableHead className="text-right">Text</TableHead><TableHead className="text-right">Exploit timing</TableHead>
-                    <TableHead className="text-right">Structural signal</TableHead><TableHead className="text-right">CVSS</TableHead>
+                    <TableHead>Rank</TableHead><TableHead>CVE</TableHead>
+                    <TableHead>Composite priority</TableHead>
+                    <TableHead className="text-right">Text signal</TableHead><TableHead className="text-right">Exploit timing</TableHead>
+                    <TableHead className="text-right">Structural</TableHead><TableHead className="text-right">CVSS</TableHead>
                     <TableHead className="text-right">EPSS</TableHead>
                     <TableHead>Criticality</TableHead><TableHead>Patch h</TableHead>
                     {view === 'plan' && <TableHead>Plan note</TableHead>}
@@ -357,12 +355,12 @@ export function SprintPlanPage() {
                         <TableRow key={item.cve_id}>
                           {view === 'plan' && <TableCell>{planned.selected ? `Scheduled · ${planned.planned_date ?? ''}` : 'Deferred'}</TableCell>}
                           <TableCell>{item.model_rank}</TableCell><TableCell className="font-mono">{item.cve_id}</TableCell>
-                          <TableCell className="text-right font-medium tabular-nums">{displayValue(item.risk_score)}</TableCell>
-                          <TableCell className="text-right" title={scoreTitle(item.status_a, item.reason_a)}>{displayValue(item.score_a)}</TableCell>
-                          <TableCell className="text-right" title={scoreTitle(item.status_b, item.reason_b)}>{displayValue(item.score_b)}</TableCell>
-                          <TableCell className="text-right" title={scoreTitle(item.status_c, item.reason_c)}>{displayValue(item.score_c)}</TableCell>
-                          <TableCell className="text-right">{displayValue(item.cvss_base_score, 1)}</TableCell>
-                          <TableCell className="text-right">{displayValue(item.epss_score)}</TableCell>
+                          <TableCell><PriorityScore score={item.risk_score} /></TableCell>
+                          <TableCell className="text-right" title={scoreTitle(item.status_a, item.reason_a)}>{formatScore(signalValue(item.score_a, item.status_a))}</TableCell>
+                          <TableCell className="text-right" title={scoreTitle(item.status_b, item.reason_b)}>{formatScore(signalValue(item.score_b, item.status_b))}</TableCell>
+                          <TableCell className="text-right" title={scoreTitle(item.status_c, item.reason_c)}>{formatScore(signalValue(item.score_c, item.status_c))}</TableCell>
+                          <TableCell className="text-right">{formatCvss(item.cvss_base_score)}</TableCell>
+                          <TableCell className="text-right">{formatEpss(item.epss_score)}</TableCell>
                           <TableCell>
                             {view === 'ranking' ? (
                               <NativeSelect
@@ -398,7 +396,7 @@ export function SprintPlanPage() {
                                   },
                                 }))}
                               />
-                            ) : displayValue(item.patch_hours, 1)}
+                            ) : item.patch_hours?.toFixed(1) ?? '—'}
                           </TableCell>
                           {view === 'plan' && <TableCell className="max-w-56 whitespace-normal text-muted-foreground">{planned.reason}</TableCell>}
                         </TableRow>
@@ -420,7 +418,7 @@ export function SprintPlanPage() {
         </Card>
       </div>
       <p className="text-sm text-muted-foreground">
-        Ranking score and schedule are distinct: the ranking orders risk signals; the planner selects the highest-value feasible tasks under each day’s estimated effort capacity. Multi-day plans run the daily optimizer in sequence and do not model dependencies, holidays, or task concurrency.
+        Ranking and schedule are distinct: the ranking orders risk signals; the planner selects the highest-value feasible tasks under each day’s estimated effort capacity. Multi-day plans run the daily optimizer in sequence and do not model dependencies, holidays, or task concurrency.
       </p>
     </div>
   )

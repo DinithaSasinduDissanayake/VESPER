@@ -131,6 +131,7 @@ npm run build
 npm run lint
 node --test src/exposure/structuralDetails.test.mjs
 node --test src/exposure/integration.test.mjs
+node --test src/lib/scoring.test.mjs
 ```
 
 The tests cover separate score semantics, null versus zero, parsing/deduplication,
@@ -150,7 +151,10 @@ Legacy sampleQueue -> getQueue/useQueue (not the active ranking data source)
 
 - `src/queue/types.ts` mirrors the shared score contracts; API response types live in `src/api/queue.ts`. Keep them in sync.
 - The Priority queue page loads the current Component D ranking from
-  `GET /api/d-fusion/ranking` and displays its top 25 rows. Its CSV button downloads
+  `GET /api/d-fusion/ranking` and shows it 25 rows per page, with search and urgency
+  filters. Rows carry an optional NVD `summary` and `affected` pairs when
+  `data/processed/vulnerabilities.parquet` is present. Scores are shown 0-100 with
+  urgency bands from `src/lib/scoring.ts`. Its CSV button downloads
   the full ranking from `GET /api/d-fusion/ranking.csv`. The separate `getQueue()`
   helper still returns sample data for pages that use the older queue contract.
 - The active ranking and C detail clients are already API-backed; changing the legacy

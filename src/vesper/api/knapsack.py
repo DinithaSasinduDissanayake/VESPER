@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+import logging
 import math
 import os
 from dataclasses import asdict
 from datetime import date, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -31,6 +33,9 @@ from vesper.config import load_settings
 router = APIRouter(prefix="/api/d-fusion", tags=["Component D"])
 CveId = Annotated[str, StringConstraints(pattern=r"^CVE-[0-9]{4}-[0-9]{4,}$")]
 MAX_DYNAMIC_PROGRAMMING_STATES = 25_000_000
+SUMMARY_MAX_CHARS = 140
+MAX_AFFECTED_PAIRS = 3
+logger = logging.getLogger(__name__)
 
 
 class CandidateOverride(BaseModel):
@@ -127,6 +132,8 @@ class RankingCandidate(BaseModel):
     data_as_of: str | None = None
     ranking_model: str | None = None
     model_selection_status: str | None = None
+    summary: str | None = None
+    affected: list[tuple[str, str]] = Field(default_factory=list)
 
 
 class RankingResponse(BaseModel):
@@ -269,11 +276,61 @@ def _load_ranking() -> RankingResponse:
     )
 
 
+def _summarize(description: object) -> str | None:
+    """One line of at most SUMMARY_MAX_CHARS characters, cut at a word boundary."""
+
+    if not isinstance(description, str):
+        return None
+    text = " ".join(description.split())
+    if len(text) <= SUMMARY_MAX_CHARS:
+        return text or None
+    cut = text[: SUMMARY_MAX_CHARS - 1]
+    return (cut.rsplit(" ", 1)[0] if " " in cut else cut) + "…"
+
+
+@lru_cache(maxsize=1)
+def _ranking_context(
+    path: Path, modified_ns: int, size: int, cve_ids: frozenset[str]
+) -> dict[str, tuple[str | None, list[tuple[str, str]]]]:
+    """Summary and first affected pairs per ranked CVE; re-read only when inputs change."""
+
+    frame = pd.read_parquet(
+        path,
+        columns=["cve_id", "description", "affected"],
+        filters=[("cve_id", "in", sorted(cve_ids))],
+    )
+    context = {}
+    for cve_id, description, affected in frame.itertuples(index=False, name=None):
+        pairs = list(dict.fromkeys(_affected_pairs(affected)))
+        context[str(cve_id)] = (_summarize(description), pairs[:MAX_AFFECTED_PAIRS])
+    return context
+
+
+def _add_context(ranking: RankingResponse) -> None:
+    """Best effort: without a readable NVD parquet the extra fields stay empty."""
+
+    try:
+        path = load_settings().data_processed / "vulnerabilities.parquet"
+        if not path.is_file():
+            return
+        stat = path.stat()
+        cve_ids = frozenset(item.cve_id for item in ranking.vulnerabilities)
+        context = _ranking_context(path, stat.st_mtime_ns, stat.st_size, cve_ids)
+    except Exception:
+        logger.warning("Ranking rows returned without NVD summaries", exc_info=True)
+        return
+    for item in ranking.vulnerabilities:
+        if item.cve_id in context:
+            item.summary, item.affected = context[item.cve_id]
+
+
 @router.get("/ranking", response_model=RankingResponse)
 def get_ranking() -> RankingResponse:
     """Load the configured Component D ranking CSV from the backend."""
 
-    return _load_ranking()
+    ranking = _load_ranking()
+    _add_context(ranking)
+    return ranking
 
 
 @router.get("/ranking.csv", response_class=FileResponse)
@@ -298,6 +355,14 @@ def _as_list(value: object) -> list:
     if isinstance(value, tuple):
         return list(value)
     return []
+
+
+def _affected_pairs(value: object) -> list[tuple[str, str]]:
+    """(vendor, product) pairs from one parquet "affected" cell."""
+
+    return [
+        (str(pair[0]), str(pair[1])) for pair in map(_as_list, _as_list(value)) if len(pair) >= 2
+    ]
 
 
 def _as_optional_float(value: object) -> float | None:
@@ -363,11 +428,7 @@ def get_cve_detail(cve_id: CveId) -> VulnerabilityFacts:
         cvss_version=str(row["cvss_version"]) if pd.notna(row["cvss_version"]) else None,
         cvss_vector=str(row["cvss_vector"]) if pd.notna(row["cvss_vector"]) else None,
         cwe_ids=[str(value) for value in _as_list(row["cwe_ids"])],
-        affected=[
-            (str(pair[0]), str(pair[1]))
-            for pair in map(_as_list, _as_list(row["affected"]))
-            if len(pair) >= 2
-        ],
+        affected=_affected_pairs(row["affected"]),
         nvd_status=str(row["nvd_status"] or ""),
         snapshot_date=_as_iso(row["snapshot_date"]),
     )

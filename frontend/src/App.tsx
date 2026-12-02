@@ -4,7 +4,7 @@ import { warmUpTextModel } from '@/api/aText'
 import { PageErrorBoundary } from '@/components/PageErrorBoundary'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
-import { mainNav, pages, type PageId } from '@/pages'
+import { navGroups, pages, type PageId } from '@/pages'
 import { ExposurePage } from '@/exposure/ExposurePage'
 import { HomePage } from '@/home/HomePage'
 import { SprintPlanPage } from '@/plan/SprintPlanPage'
@@ -106,12 +106,22 @@ function App() {
           </span>
         </button>
 
-        <nav aria-label="Main" className="flex flex-1 flex-wrap gap-1 p-3 md:flex-col md:flex-nowrap">
-          {mainNav.map((id) => (
-            <NavItem key={id} id={id} activeId={activeId} onSelect={goTo} />
+        <nav aria-label="Main" className="flex flex-1 flex-col gap-4 overflow-y-auto p-3">
+          {navGroups.map((group) => (
+            <div key={group.label} role="group" aria-label={group.label} className="flex flex-col gap-1">
+              <p className="px-3 text-xs font-semibold tracking-wider text-muted-foreground uppercase">{group.label}</p>
+              <div className="flex flex-wrap gap-1 md:flex-col md:flex-nowrap">
+                {group.pages.map((id) => (
+                  <NavItem key={id} id={id} activeId={activeId} onSelect={goTo} />
+                ))}
+              </div>
+            </div>
           ))}
         </nav>
 
+        <div className="flex flex-col border-t p-3">
+          <NavItem id="scores" activeId={activeId} onSelect={goTo} />
+        </div>
       </aside>
       </div>
 

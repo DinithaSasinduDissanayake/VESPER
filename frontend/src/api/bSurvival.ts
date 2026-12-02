@@ -1,5 +1,7 @@
 // Component B (exploit timing) live API. Backend: src/vesper/api/b_survival.py.
 
+import { plainMessage } from '@/lib/scoring'
+
 export type Point = [day: number, chance: number]
 
 export type Features = {
@@ -72,7 +74,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const body = await response.json().catch(() => null)
   if (!response.ok) {
     const detail = typeof body?.detail === 'string' ? body.detail : `Request failed (HTTP ${response.status})`
-    throw new Error(response.status === 503 ? `Timing model not available: ${detail}` : detail)
+    throw new Error(plainMessage(response.status === 503 ? `Timing model not available: ${detail}` : detail))
   }
   return body as T
 }

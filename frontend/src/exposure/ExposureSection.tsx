@@ -1,7 +1,8 @@
-import { useId, useState } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import { ChevronDown, Database, Network } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
+import { plainMessage } from '@/lib/scoring'
 import { StructuralRelationshipGraph } from './StructuralRelationshipGraph'
 import { StructuralSummary } from './StructuralSummary'
 import { StructuralCvssComparison } from './StructuralCvssComparison'
@@ -45,7 +46,7 @@ function artifactsMissing(message: string) {
   return message.startsWith('Component C artifacts unavailable')
 }
 
-export function ExposureSection({ resource, item }: { resource?: StructuralDetailsState; item?: QueueItem }) {
+export function ExposureSection({ resource, item, headerNote }: { resource?: StructuralDetailsState; item?: QueueItem; headerNote?: ReactNode }) {
   const id = useId()
   if (!resource && item) {
     return <ScoreSection title="Structural signal" score={findScore(item, 'c_graph')} />
@@ -57,6 +58,7 @@ export function ExposureSection({ resource, item }: { resource?: StructuralDetai
       <CardHeader className="gap-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3"><span className="rounded-xl border border-structural-border/40 bg-structural-soft p-2.5 text-structural"><Network className="size-5" aria-hidden="true" /></span><div><h3 id={`${id}-title`} className="text-lg font-semibold tracking-tight">Structural Relationships</h3><p className="mt-1 text-sm text-muted-foreground">CVE–Product–Weakness graph analysis</p></div></div>
+          {headerNote}
           {resource.state === 'loaded' && resource.data.dataSource === 'sample' && <span className="rounded-full border border-dashed bg-muted/40 px-3 py-1 text-xs font-semibold uppercase tracking-wider">Sample / demo data</span>}
         </div>
       </CardHeader>
@@ -64,7 +66,7 @@ export function ExposureSection({ resource, item }: { resource?: StructuralDetai
         {resource.state === 'loading' && <p role="status" className="rounded-xl border border-dashed p-8 text-muted-foreground">Loading structural relationships…</p>}
         {resource.state === 'error' && (artifactsMissing(resource.message)
           ? <p role="status" className="rounded-xl border border-dashed p-6 text-sm text-muted-foreground">Structural details not loaded on this machine. Any structural score shown elsewhere comes from the ranking file.</p>
-          : <div role="alert" className="rounded-xl border p-6"><p className="font-medium">Structural relationships could not be loaded</p><p className="mt-2 text-sm text-muted-foreground">{resource.message}</p></div>)}
+          : <div role="alert" className="rounded-xl border p-6"><p className="font-medium">Structural relationships could not be loaded</p><p className="mt-2 text-sm text-muted-foreground">{plainMessage(resource.message)}</p></div>)}
         {resource.state === 'loaded' && <>
           {resource.data.dataSource === 'sample' && <p className="rounded-lg border border-dashed px-3 py-2 text-sm leading-relaxed text-muted-foreground">Illustrative UI fixtures only. All scores, relationships and provenance shown here are sample data, including when the selected CVE ID is real. They are not validated research results.</p>}
           <StructuralSummary data={resource.data} />

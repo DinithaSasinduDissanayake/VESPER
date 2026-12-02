@@ -26,9 +26,9 @@ export function ExposurePage() {
   return (
     <div className="mx-auto flex max-w-6xl min-w-0 flex-col gap-5">
       <div>
-        <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Research workbench - current snapshot</p>
+        <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Saved snapshot</p>
         <h2 className="mt-2 text-xl font-semibold tracking-tight">Explore recorded relationships</h2>
-        <p className="mt-1 max-w-2xl text-sm text-muted-foreground">Look up a CVE in the configured Component C artifacts. Structural ranking, local connectivity and relationship evidence retain their own snapshot and availability.</p>
+        <p className="mt-1 max-w-2xl text-sm text-muted-foreground">Look up a CVE to see the products and weaknesses recorded with it, and how prominent it is in that graph.</p>
       </div>
       <form onSubmit={lookup} className="flex flex-wrap items-end gap-3 rounded-xl border bg-card p-4">
         <label className="flex min-w-0 flex-1 flex-col gap-1.5 text-xs font-medium" htmlFor="structural-cve-id">CVE ID

@@ -1,6 +1,8 @@
 // Component A (text signal) API: score one pasted description.
 // Backend: src/vesper/api/a_text.py and components/a_text/score.py (score_description).
 
+import { plainMessage } from '@/lib/scoring'
+
 export type WordContribution = {
   term: string // a word or word pair the model read
   contribution: number // this term's share of the log-odds (+ pushes up, - pushes down)
@@ -49,7 +51,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
   const body = await response.json().catch(() => null)
   if (response.status === 503) {
-    throw new ModelUnavailableError(body?.detail ?? 'The text model is not available.')
+    throw new ModelUnavailableError(plainMessage(body?.detail ?? 'The text model is not available.'))
   }
   // The Vite proxy answers 500/502/504 with no JSON body when the backend is down.
   if (!body && [500, 502, 504].includes(response.status)) {
@@ -57,7 +59,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!response.ok) {
     const detail = typeof body?.detail === 'string' ? body.detail : `Request failed (${response.status})`
-    throw new Error(detail)
+    throw new Error(plainMessage(detail))
   }
   return body as T
 }
