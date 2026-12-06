@@ -6,6 +6,7 @@ from vesper.components.b_survival.link_sources import (
     as_day,
     link_sources,
     load_clean_tables,
+    load_github_poc,
 )
 from vesper.components.b_survival.link_sources import (
     print_report as print_link_report,
@@ -36,6 +37,16 @@ INPUT_COLUMNS = [
 ]
 TIME_VARYING_COLUMNS = ["exploit_first_date"]
 OUTPUT_COLUMNS = IDENTITY_COLUMNS + OUTCOME_COLUMNS + INPUT_COLUMNS + TIME_VARYING_COLUMNS
+# GitHub PoC columns, kept apart: NOT model features. The first two are known on
+# day 0; the last three are known only later (re-censored in train splits).
+POC_COLUMNS = [
+    "github_poc_at_publication",
+    "poc_before_publication",
+    "github_poc_date",
+    "days_publication_to_poc",
+    "github_poc_repo_count",
+]
+TABLE_COLUMNS = OUTPUT_COLUMNS + POC_COLUMNS
 
 # How dates are written in the CSV: ISO 8601 with "Z" (UTC), like the clean tables
 CSV_DATE_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -69,6 +80,18 @@ def build_survival_table(linked, snapshot_date=SNAPSHOT_DATE):
     # An empty date compares as False: no exploit, so no exploit at publication
     exploit_at_publication = first_exploit_day <= published_day
 
+    # GitHub PoC: a PoC dated before publication counts as day 0, and is flagged
+    # (a linked table made without PoC data has no PoC columns: no PoC anywhere)
+    if "github_poc_date" not in linked:
+        linked = linked.assign(
+            github_poc_date=pd.Series(pd.NaT, index=linked.index, dtype="datetime64[ns, UTC]"),
+            github_poc_repo_count=0,
+        )
+    poc_day = linked["github_poc_date"].dt.normalize()
+    raw_poc_days = (poc_day - published_day).dt.days
+    poc_before_publication = raw_poc_days < 0
+    days_publication_to_poc = raw_poc_days.clip(lower=0)
+
     table = pd.DataFrame(
         {
             "cve_id": linked["cve_id"],
@@ -87,9 +110,14 @@ def build_survival_table(linked, snapshot_date=SNAPSHOT_DATE):
             "cwe_ids": linked["cwe_ids"],
             "exploit_at_publication": exploit_at_publication,
             "exploit_first_date": first_exploit_day,
+            "github_poc_at_publication": days_publication_to_poc == 0,
+            "poc_before_publication": poc_before_publication,
+            "github_poc_date": poc_day,
+            "days_publication_to_poc": days_publication_to_poc,
+            "github_poc_repo_count": linked["github_poc_repo_count"],
         }
     )
-    return table[OUTPUT_COLUMNS].reset_index(drop=True)
+    return table[TABLE_COLUMNS].reset_index(drop=True)
 
 
 def filter_cohort(table, cohort):
@@ -211,7 +239,8 @@ def main(settings=None):
 
     print("Reading:", processed_dir)
     nvd, kev, exploits = load_clean_tables(processed_dir)
-    linked, link_report = link_sources(nvd, kev, [exploits])
+    github_poc = load_github_poc(processed_dir)
+    linked, link_report = link_sources(nvd, kev, [exploits], github_poc=github_poc)
     print_link_report(link_report)
     print()
 
@@ -227,6 +256,7 @@ def main(settings=None):
     output_path = processed_dir / OUTPUT_FILE_NAME
     out = table.copy()
     out["exploit_first_date"] = out["exploit_first_date"].dt.strftime("%Y-%m-%d")
+    out["github_poc_date"] = out["github_poc_date"].dt.strftime("%Y-%m-%d")
     out.to_csv(output_path, index=False, date_format=CSV_DATE_FORMAT)
     print("Saved to:", output_path)
     return output_path

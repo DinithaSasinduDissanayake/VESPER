@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from vesper.components.b_survival import clean_exploitdb, clean_kev, clean_nvd
+from vesper.components.b_survival import clean_exploitdb, clean_github_poc, clean_kev, clean_nvd
 from vesper.components.b_survival.study_design import PROCESSED_SUBFOLDER, STUDY_START
 from vesper.config import load_settings
 
@@ -90,7 +90,7 @@ def explain_unmatched(cve_ids, nvd, study_ids, study_start=STUDY_START):
     }
 
 
-def link_sources(nvd, kev, exploit_tables, study_start=STUDY_START):
+def link_sources(nvd, kev, exploit_tables, study_start=STUDY_START, github_poc=None):
     """Link NVD, KEV and the exploit tables into one table, one row per study CVE.
 
     Returns the linked table and a report (a dictionary of counts).
@@ -98,6 +98,8 @@ def link_sources(nvd, kev, exploit_tables, study_start=STUDY_START):
     Columns added to the NVD columns:
         in_kev, kev_date_added, added_on_kev_start_date     from KEV (up to the snapshot)
         first_exploit_date, exploit_count                    from the exploit tables
+        github_poc_date, github_poc_repo_count               from the GitHub PoC table
+                                                             (missing / 0 if none)
 
     kev_date_added is an OUTCOME. It is kept only so that survival_table.py can
     work out the duration and the event; it must never become an input.
@@ -135,6 +137,40 @@ def link_sources(nvd, kev, exploit_tables, study_start=STUDY_START):
         exploits["cve_id"], nvd, study["cve_id"], study_start
     )
 
+    # --- 4. GitHub PoC: earliest repo date and repo count per CVE -------------
+    linked, report["github_poc"] = link_github_poc(linked, github_poc)
+    return linked, report
+
+
+def link_github_poc(linked, github_poc):
+    """Add github_poc_date and github_poc_repo_count (one row per CVE is kept).
+
+    A PoC dated after the snapshot is ignored: its date is missing and its
+    count 0, as if it did not exist. `github_poc` may be None (no PoC data).
+    """
+    report = {"poc_rows": 0, "poc_ignored_after_snapshot": 0, "poc_cves_matched": 0}
+    columns = {
+        "github_poc_date": pd.Series(dtype="datetime64[ns, UTC]"),
+        "github_poc_repo_count": pd.Series(dtype="int64"),
+    }
+    poc = pd.DataFrame({"cve_id": pd.Series(dtype=str), **columns})
+    if github_poc is not None:
+        report["poc_rows"] = len(github_poc)
+        report["poc_ignored_after_snapshot"] = int(github_poc["after_snapshot"].sum())
+        used = github_poc[~github_poc["after_snapshot"].astype(bool)]
+        poc = pd.DataFrame(
+            {
+                "cve_id": used["cve_id"],
+                "github_poc_date": used["github_poc_date"],
+                "github_poc_repo_count": used["github_poc_repos"].astype(int),
+            }
+        )
+    rows = len(linked)
+    linked = linked.merge(poc, on="cve_id", how="left", validate="one_to_one")
+    if len(linked) != rows:
+        raise ValueError("Linking the GitHub PoC table changed the number of rows")
+    linked["github_poc_repo_count"] = linked["github_poc_repo_count"].fillna(0).astype(int)
+    report["poc_cves_matched"] = int(linked["github_poc_date"].notna().sum())
     return linked, report
 
 
@@ -197,6 +233,16 @@ def load_clean_tables(processed_dir):
         for column in columns:
             table[column] = pd.to_datetime(table[column], format="ISO8601", utc=True)
     return nvd, kev, exploits
+
+
+def load_github_poc(processed_dir):
+    """Read the clean GitHub PoC table, or None if it has not been made."""
+    path = processed_dir / clean_github_poc.OUTPUT_FILE_NAME
+    if not path.exists():
+        return None
+    poc = pd.read_csv(path)
+    poc["github_poc_date"] = pd.to_datetime(poc["github_poc_date"], format="ISO8601", utc=True)
+    return poc
 
 
 def main(settings=None):

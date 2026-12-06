@@ -9,7 +9,7 @@ from vesper.components.b_survival.eda import build_study_table
 from vesper.components.b_survival.link_sources import link_sources
 from vesper.components.b_survival.survival_table import (
     INPUT_COLUMNS,
-    OUTPUT_COLUMNS,
+    TABLE_COLUMNS,
     build_survival_table,
     check_duration_not_negative,
     check_event_is_zero_or_one,
@@ -219,7 +219,7 @@ def test_there_is_no_plain_has_any_exploit_column():
         for column in table.columns
     )
     assert "kev_date_added" not in table.columns
-    assert list(table.columns) == OUTPUT_COLUMNS
+    assert list(table.columns) == TABLE_COLUMNS
 
 
 def test_input_columns_do_not_change_when_the_kev_date_changes():
@@ -386,7 +386,7 @@ def test_main_writes_the_survival_table_and_stops_when_a_check_fails(tmp_path):
 
     assert output_path == processed / "survival_table.csv"
     saved = pd.read_csv(output_path, dtype={"exploit_first_date": "str"})
-    assert list(saved.columns) == OUTPUT_COLUMNS
+    assert list(saved.columns) == TABLE_COLUMNS
     # The 2015 CVE is outside the study window
     assert list(saved["cve_id"]) == ["CVE-2022-0001", "CVE-2022-0002"]
     assert list(saved["event"]) == [1, 0]

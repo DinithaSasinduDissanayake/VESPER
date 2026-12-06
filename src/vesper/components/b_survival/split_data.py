@@ -70,6 +70,13 @@ def recensor_train(train, cutoff):
     unknown_exploit = result["exploit_first_date"] >= cutoff_day
     result.loc[unknown_exploit, "exploit_first_date"] = pd.NaT
 
+    # The same for a GitHub PoC (when the table has the PoC columns)
+    if "github_poc_date" in result:
+        unknown_poc = result["github_poc_date"] >= cutoff_day
+        result.loc[unknown_poc, "github_poc_date"] = pd.NaT
+        result.loc[unknown_poc, "days_publication_to_poc"] = float("nan")
+        result.loc[unknown_poc, "github_poc_repo_count"] = 0
+
     events_recensored = int(((train["event"] == 1) & ~known_event).sum())
     return result, events_recensored, int(unknown_exploit.sum())
 
@@ -205,6 +212,10 @@ def load_survival_table(path):
     table["exploit_first_date"] = pd.to_datetime(
         table["exploit_first_date"], format="%Y-%m-%d", utc=True
     )
+    if "github_poc_date" in table:
+        table["github_poc_date"] = pd.to_datetime(
+            table["github_poc_date"], format="%Y-%m-%d", utc=True
+        )
     return table
 
 
@@ -212,6 +223,8 @@ def save_split(table, path):
     """Write one train or test table, with dates written like survival_table.csv."""
     out = table.copy()
     out["exploit_first_date"] = out["exploit_first_date"].dt.strftime("%Y-%m-%d")
+    if "github_poc_date" in out:
+        out["github_poc_date"] = out["github_poc_date"].dt.strftime("%Y-%m-%d")
     out.to_csv(path, index=False, date_format=CSV_DATE_FORMAT)
 
 
