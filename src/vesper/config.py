@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-DATA_SOURCES = ("nvd", "kev", "epss", "exploitdb")
+DATA_SOURCES = ("nvd", "kev", "epss", "exploitdb", "github_poc")
 
 
 @dataclass(frozen=True)
