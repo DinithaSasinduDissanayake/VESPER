@@ -11,6 +11,7 @@ from vesper.components.b_survival.link_sources import (
 from vesper.components.b_survival.link_sources import (
     print_report as print_link_report,
 )
+from vesper.components.b_survival.poc_features import load_poc_repos, poc_features_at
 from vesper.components.b_survival.study_design import (
     COHORTS,
     KEV_START_DATE,
@@ -245,6 +246,10 @@ def main(settings=None):
     print()
 
     table = build_survival_table(linked)
+    # PoC columns as known on the snapshot day, from the repo-level table
+    poc_repos = load_poc_repos(processed_dir)
+    if poc_repos is not None:
+        table = poc_features_at(table, poc_repos, SNAPSHOT_DATE)
     checks = run_checks(table, expected_rows=link_report["study_cves"])
     print_summary(summarize(table), checks)
 

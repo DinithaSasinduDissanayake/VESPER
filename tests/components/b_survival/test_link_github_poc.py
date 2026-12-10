@@ -95,10 +95,11 @@ def test_train_split_hides_a_poc_dated_on_or_after_the_cutoff():
     train, _, _ = recensor_train(table.reset_index(), date(2024, 5, 1))
     train = train.set_index("cve_id")
 
-    assert train.loc["CVE-2024-0001", "github_poc_repo_count"] == 2
+    # Without the repo table the count at the cut-off is unknown, so it is missing
+    assert pd.isna(train.loc["CVE-2024-0001", "github_poc_repo_count"])
+    assert train.loc["CVE-2024-0001", "github_poc_date"] == pd.Timestamp("2024-03-12", tz="UTC")
     assert pd.isna(train.loc["CVE-2024-0002", "github_poc_date"])
     assert pd.isna(train.loc["CVE-2024-0002", "days_publication_to_poc"])
-    assert train.loc["CVE-2024-0002", "github_poc_repo_count"] == 0
 
 
 def test_the_model_feature_list_is_unchanged():

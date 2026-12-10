@@ -11,6 +11,7 @@ from vesper.contracts.vulnerability import CVE_ID_PATTERN
 
 OUTPUT_FILE_NAME = "github_poc_clean.csv"
 REPORT_FILE_NAME = "github_poc_clean_report.csv"
+REPOS_FILE_NAME = "github_poc_repos.csv"
 CSV_DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 REPO_FIELDS = ["full_name", "fork", "created_at", "stargazers_count"]
 
@@ -96,6 +97,7 @@ def clean_github_poc(files, snapshot_date=SNAPSHOT_DATE):
     table["after_snapshot"] = table["github_poc_date"].dt.normalize() > snapshot
     report["cves_after"] = len(table)
     report["flagged_after_snapshot"] = int(table["after_snapshot"].sum())
+    report["repos"] = repos[["cve_id", "full_name", "created_at"]].reset_index(drop=True)
     return table.reset_index(drop=True), report
 
 
@@ -103,6 +105,8 @@ def print_report(report):
     """Print what the cleaning kept and removed, and why."""
     print("GitHub PoC cleaning report")
     for key, value in report.items():
+        if key == "repos":
+            continue
         print(f"  {key}: {value}")
 
 
@@ -119,6 +123,8 @@ def main(settings=None):
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / OUTPUT_FILE_NAME
     table.to_csv(output_path, index=False, date_format=CSV_DATE_FORMAT)
+    repos = report.pop("repos")
+    repos.to_csv(output_dir / REPOS_FILE_NAME, index=False, date_format=CSV_DATE_FORMAT)
     pd.DataFrame([report]).to_csv(output_dir / REPORT_FILE_NAME, index=False)
     print("Saved to:", output_path)
     return output_path
