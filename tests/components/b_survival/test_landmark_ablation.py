@@ -2,8 +2,6 @@
 
 import numpy as np
 import pandas as pd
-import pytest
-from test_landmark_model import landmark_rows
 
 from vesper.components.b_survival.cox_model import fit_cox
 from vesper.components.b_survival.evaluate import bootstrap_c_index_difference, precision_at_k
@@ -19,18 +17,8 @@ from vesper.components.b_survival.landmark_ablation import (
 from vesper.components.b_survival.landmark_model import LandmarkEncoder
 
 
-@pytest.fixture(scope="module")
-def train():
-    return landmark_rows(800, seed=1)
-
-
-@pytest.fixture(scope="module")
-def test_rows():
-    return landmark_rows(400, seed=2)
-
-
-def test_each_step_adds_one_group_and_keeps_the_earlier_ones(train):
-    columns = LandmarkEncoder().fit(train).columns
+def test_each_step_adds_one_group_and_keeps_the_earlier_ones(landmark_train):
+    columns = LandmarkEncoder().fit(landmark_train).columns
     steps = step_columns(columns)
     assert list(steps) == list(STEPS)
     assert "cvss_score_std" in steps["a_cvss"]
@@ -46,11 +34,13 @@ def test_each_step_adds_one_group_and_keeps_the_earlier_ones(train):
         assert set(steps[earlier]) < set(steps[later])
 
 
-def test_the_full_step_is_the_landmark_cox(train, test_rows):
+def test_the_full_step_is_the_landmark_cox(landmark_train, landmark_test):
     from vesper.components.b_survival.landmark_model import fit_landmark_cox
 
-    models = fit_ablation(train)
-    assert np.allclose(models["e_full"].risk(test_rows), fit_landmark_cox(train).risk(test_rows))
+    models = fit_ablation(landmark_train)
+    assert np.allclose(
+        models["e_full"].risk(landmark_test), fit_landmark_cox(landmark_train).risk(landmark_test)
+    )
 
 
 def test_tie_range_without_ties_is_a_single_value():
@@ -87,9 +77,11 @@ def test_p_at_k_difference_finds_a_better_ranking():
     assert lower <= point <= upper
 
 
-def test_ablation_differences_are_paired_with_evaluate(train, test_rows):
-    day0 = fit_cox(train, name="day0_cox")
-    metrics, differences, _ = evaluate_ablation(train, test_rows, day0, 7, n_resamples=30)
+def test_ablation_differences_are_paired_with_evaluate(landmark_train, landmark_test):
+    day0 = fit_cox(landmark_train, name="day0_cox")
+    metrics, differences, _ = evaluate_ablation(
+        landmark_train, landmark_test, day0, 7, n_resamples=30
+    )
     assert [row["model"] for row in metrics] == [*STEPS, "cvss_rank", "day0_cox"]
     for row in metrics:
         assert row["p_at_100_tie_low"] <= row["p_at_100"] <= row["p_at_100_tie_high"]
@@ -99,10 +91,10 @@ def test_ablation_differences_are_paired_with_evaluate(train, test_rows):
     assert list(steps["compared_with"])[:4] == list(STEPS[:4])
     # Same resamples as evaluate.bootstrap_c_index_difference
     by = {row["model"]: row for row in metrics}
-    time, event = test_rows["duration_days"], test_rows["event"]
-    risk_full = fit_ablation(train)["e_full"].risk(test_rows)
+    time, event = landmark_test["duration_days"], landmark_test["event"]
+    risk_full = fit_ablation(landmark_train)["e_full"].risk(landmark_test)
     expected = bootstrap_c_index_difference(
-        time, event, risk_full, test_rows["cvss_base_score"], 30
+        time, event, risk_full, landmark_test["cvss_base_score"], 30
     )
     row = frame[
         (frame["model"] == "e_full")
