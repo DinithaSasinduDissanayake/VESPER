@@ -27,6 +27,7 @@ from vesper.components.b_survival.evaluate import (
     precision_at_k,
 )
 from vesper.components.b_survival.features import drop_missing_cvss
+from vesper.components.b_survival.frontend_export import affected_vendor_product
 from vesper.components.b_survival.landmark import LANDMARK_SUBFOLDER
 from vesper.components.b_survival.landmark_ablation import (
     bootstrap_samples,
@@ -169,12 +170,18 @@ def p_at_ks(time, event, risks, ks=TOP_KS, n_resamples=N_BOOTSTRAP, seed=SEED):
     return pd.DataFrame(result)
 
 
-def vendor_products(nvd_dir, cve_ids):
-    """{cve_id: (vendor/product, short description)} from the raw NVD files.
+def vendor_label(vendor, product):
+    """'vendor / product' for a table; one of them alone if the other is missing."""
+    return " / ".join(part for part in (vendor, product) if part)
 
-    NVD lists every affected CPE, downstream products included, in no useful
-    order. The CPE whose product name appears in the English description is
-    taken; if none does, the first application CPE, then any CPE.
+
+def vendor_products(nvd_dir, cve_ids):
+    """{cve_id: (vendor / product, short description)} from the raw NVD files.
+
+    Vendor and product come from the CNA "affected" data, the same source as the
+    frontend export (frontend_export.affected_vendor_product), not from the CPEs:
+    NVD lists every affected CPE, downstream products included, and escaped
+    names such as erlang/otp were split wrongly.
     """
     wanted, found = set(cve_ids), {}
     for path in sorted(nvd_dir.glob("nvd_*.json.gz"), reverse=True):
@@ -190,16 +197,8 @@ def vendor_products(nvd_dir, cve_ids):
             text = next(
                 (d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"), ""
             )
-            names = []
-            for config in cve.get("configurations", []):
-                for node in config.get("nodes", []):
-                    for match in node.get("cpeMatch", []):
-                        if match.get("vulnerable"):
-                            parts = match["criteria"].replace("\\", "").split(":")
-                            product = parts[4]
-                            named = product.replace("_", " ").lower() in text.lower()
-                            names.append((not named, parts[2] != "a", f"{parts[3]}/{product}"))
-            found[cve["id"]] = (min(names)[2] if names else "", " ".join(text.split())[:90])
+            label = vendor_label(*affected_vendor_product(cve))
+            found[cve["id"]] = (label, " ".join(text.split())[:90])
     return found
 
 

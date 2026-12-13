@@ -13,6 +13,14 @@ import pandas as pd
 
 from vesper.components.b_survival.cox_model import fit_cox
 from vesper.components.b_survival.features import NUMERIC_COLUMN, drop_missing_cvss
+from vesper.components.b_survival.landmark import build_landmark, landmark_features
+from vesper.components.b_survival.landmark_model import fit_landmark_cox
+from vesper.components.b_survival.poc_history import (
+    LISTINGS_FILE_NAME,
+    as_known_repos,
+    read_listings,
+)
+from vesper.components.b_survival.reasons import reasons_for_rows
 from vesper.components.b_survival.split_data import load_survival_table, split_at_cutoff
 from vesper.components.b_survival.study_design import (
     KEV_START_DATE,
@@ -52,6 +60,48 @@ REASON_NOT_ELIGIBLE = (
 REASON_NO_CVSS = "No CVSS 3.x score: a model input is missing."
 REASON_EXTRAPOLATED = "The horizon reaches past the longest train follow-up; not extrapolated."
 
+# Extra columns after the 11 Score columns. Component D reads only the 11; these
+# add the 30/90/365-day estimates of both models, the L7 landmark ("updated
+# forecast", as-known GitHub PoC listings) and three plain-word reasons.
+RISK_HORIZONS = (30, 90, 365)
+LANDMARK_DAYS = 7
+LANDMARK_VERSION_SUFFIX = "0.1"
+LATE_NVD_DAYS = 365
+EXTRA_COLUMNS = [
+    "known_kev",
+    *[f"d0_risk_{h}d" for h in RISK_HORIZONS],
+    "landmark_used",
+    *[f"lm_risk_{h}d" for h in RISK_HORIZONS],
+    "lm_model_version",
+    "lm_status",
+    "lm_reason",
+    "reason_1",
+    "reason_2",
+    "reason_3",
+    f"poc_repos_by_L{LANDMARK_DAYS}",
+    f"days_since_first_poc_at_L{LANDMARK_DAYS}",
+]
+REASON_TOO_YOUNG = (
+    f"Younger than {LANDMARK_DAYS} days: the updated (L{LANDMARK_DAYS}) forecast starts on "
+    f"day {LANDMARK_DAYS}."
+)
+REASON_NO_LANDMARK = "No L7 landmark model: the GitHub PoC listings were not available."
+REASON_LATE_NVD = "PoC existed over 1 year before NVD publication (late NVD entry)"
+EXTRA_SEMANTICS = {
+    "known_kev": "Listed in CISA KEV before the decision day; every forecast column is empty.",
+    "d0_risk_<h>d": "Day-0 Cox: 1 - S(age + h | x) / S(age | x), the chance of a KEV listing "
+    "in the next h days given none so far. Empty past the longest train follow-up.",
+    "landmark_used": "L7 when the updated forecast is given, otherwise none.",
+    "lm_risk_<h>d": "L7 landmark Cox (as-known GitHub PoC listings by publication + 7): "
+    "1 - S_L(a + h) / S_L(a), a = age - 7, the chance of a KEV listing in the next h days "
+    "given none so far. At age 7 this is the chance from day 7.",
+    "lm_status, lm_reason": "As status and reason, for the L7 forecast. lm_reason also flags "
+    "a late NVD entry (first PoC over 1 year before publication); the score is kept.",
+    "reason_<n>": "Plain-word reasons from the factors that raise the risk most "
+    "(coef x (value - train mean)); from the L7 model when it is used, else day-0.",
+    "poc_repos_by_L7, days_since_first_poc_at_L7": "The L7 PoC inputs (as-known).",
+}
+
 
 def start_of_day(day):
     """00:00 UTC of a date, as a timezone-aware datetime."""
@@ -62,11 +112,144 @@ def model_version(trained_through, kind="cox"):
     return f"b_survival-{kind}-{trained_through.date().isoformat()}-{MODEL_VERSION_SUFFIX}"
 
 
+def scoring_train(table, trained_through, cohort=COHORT):
+    """The cohort's CVEs published before trained_through, with a CVSS score."""
+    train, _, _ = split_at_cutoff(filter_cohort(table, cohort), trained_through.date())
+    return drop_missing_cvss(train)[0]
+
+
 def fit_scoring_model(table, trained_through, cohort=COHORT):
     """Fit the Cox model on the cohort's CVEs published before trained_through."""
-    train, _, _ = split_at_cutoff(filter_cohort(table, cohort), trained_through.date())
-    train, _ = drop_missing_cvss(train)
-    return fit_cox(train)
+    return fit_cox(scoring_train(table, trained_through, cohort))
+
+
+def landmark_model_version(trained_through):
+    day = trained_through.date().isoformat()
+    return f"b_survival-landmark{LANDMARK_DAYS}-asknown-{day}-{LANDMARK_VERSION_SUFFIX}"
+
+
+def known_repos(listings, decision_time):
+    """As-known repo table: repos nomi-sec had listed before the decision time."""
+    listed = listings[listings["first_listed"] < pd.Timestamp(decision_time)]
+    return as_known_repos(listed)
+
+
+def fit_landmark_scoring_model(table, trained_through, listings, cohort=COHORT):
+    """The L7 landmark Cox model and its train rows (None, None if too few events)."""
+    train = scoring_train(table, trained_through, cohort)
+    repos = known_repos(listings, trained_through)
+    rows = build_landmark(train, LANDMARK_DAYS, repos, cutoff=trained_through.date())
+    model = fit_landmark_cox(rows)
+    return (model, rows) if model is not None else (None, None)
+
+
+def build_extra_columns(
+    table,
+    records,
+    decision_time,
+    model,
+    train,
+    landmark_model=None,
+    landmark_train=None,
+    listings=None,
+    trained_through=None,
+):
+    """The EXTRA_COLUMNS for the records of build_timing_scores, in the same order."""
+    decision = pd.Timestamp(decision_time).tz_convert("UTC")
+    rows = table[table["published_at"] < decision].reset_index(drop=True)
+    if list(rows["cve_id"]) != [r.cve_id for r in records]:
+        raise ValueError("The records do not match the survival table rows")
+    age = (decision.normalize() - rows["published_at"].dt.normalize()).dt.days.to_numpy()
+    status = np.array([r.status.value for r in records])
+    has_cvss = rows[NUMERIC_COLUMN].notna().to_numpy()
+    out = pd.DataFrame(index=rows.index, columns=EXTRA_COLUMNS, dtype=object)
+    out["known_kev"] = status == ScoreStatus.ALREADY_EXPLOITED.value
+
+    # Day-0 model, from the CVE's age
+    available = status == ScoreStatus.AVAILABLE.value
+    for h in RISK_HORIZONS:
+        ok = available & (age + h <= model.train_max_follow_up)
+        values = np.full(len(rows), np.nan)
+        if ok.any():
+            values[ok] = model.listed_within_next(rows[ok], age[ok], h)
+        out[f"d0_risk_{h}d"] = values
+
+    # L7 landmark model, from day 7
+    out["landmark_used"] = "none"
+    eligible = (status != ScoreStatus.NOT_ELIGIBLE.value) & ~out["known_kev"].to_numpy()
+    lm_status = np.where(
+        out["known_kev"], ScoreStatus.ALREADY_EXPLOITED.value, ScoreStatus.NOT_ELIGIBLE.value
+    ).astype(object)
+    lm_reason = np.where(out["known_kev"], REASON_ALREADY_EXPLOITED, REASON_NOT_ELIGIBLE)
+    lm_reason = lm_reason.astype(object)
+    lm_status[eligible & ~has_cvss] = ScoreStatus.ABSTAINED.value
+    lm_reason[eligible & ~has_cvss] = REASON_NO_CVSS
+    candidates = eligible & has_cvss
+    young = candidates & (age < LANDMARK_DAYS)
+    lm_status[young] = ScoreStatus.ABSTAINED.value
+    lm_reason[young] = REASON_TOO_YOUNG
+    old_enough = candidates & ~young
+    if landmark_model is None:
+        lm_status[old_enough] = ScoreStatus.ABSTAINED.value
+        lm_reason[old_enough] = REASON_NO_LANDMARK
+        old_enough = np.zeros(len(rows), dtype=bool)
+    for h in RISK_HORIZONS:
+        out[f"lm_risk_{h}d"] = np.nan
+    lm_used = np.zeros(len(rows), dtype=bool)
+    if old_enough.any():
+        lm_rows = rows[old_enough].copy()
+        lm_rows = pd.concat(
+            [lm_rows, landmark_features(lm_rows, LANDMARK_DAYS, known_repos(listings, decision))],
+            axis=1,
+        )
+        since = (age[old_enough] - LANDMARK_DAYS).astype(float)
+        idx = np.flatnonzero(old_enough)
+        for h in RISK_HORIZONS:
+            ok = since + h <= landmark_model.train_max_follow_up
+            values = np.full(len(lm_rows), np.nan)
+            if ok.any():
+                values[ok] = landmark_model.listed_within_next(lm_rows[ok], since[ok], h)
+            out.loc[idx, f"lm_risk_{h}d"] = values
+        has_30 = out.loc[idx, f"lm_risk_{RISK_HORIZONS[0]}d"].notna().to_numpy()
+        lm_status[idx] = np.where(has_30, ScoreStatus.AVAILABLE.value, ScoreStatus.ABSTAINED.value)
+        lm_reason[idx] = np.where(has_30, None, REASON_EXTRAPOLATED)
+        lm_used[idx[has_30]] = True
+        count = lm_rows["github_poc_repo_count_by_L"].to_numpy()
+        days = lm_rows["days_since_first_poc_at_L"].to_numpy(dtype=float)
+        out.loc[idx, f"poc_repos_by_L{LANDMARK_DAYS}"] = count
+        out.loc[idx, f"days_since_first_poc_at_L{LANDMARK_DAYS}"] = days
+        late = has_30 & (days - LANDMARK_DAYS > LATE_NVD_DAYS)
+        lm_reason[idx[late]] = REASON_LATE_NVD
+    out.loc[lm_used, "landmark_used"] = f"L{LANDMARK_DAYS}"
+    out["lm_status"] = lm_status
+    out["lm_reason"] = lm_reason
+    if trained_through is not None:
+        out.loc[lm_used, "lm_model_version"] = landmark_model_version(trained_through)
+
+    # Reasons: from the L7 model when it is used, else from day-0
+    reasons = [[] for _ in range(len(rows))]
+    d0_only = available & ~lm_used
+    if d0_only.any():
+        d0_rows = rows[d0_only]
+        means = model.features(train).mean()
+        texts = reasons_for_rows(model, d0_rows, means, d0_rows[NUMERIC_COLUMN])
+        for i, text in zip(np.flatnonzero(d0_only), texts, strict=True):
+            reasons[i] = text
+    if lm_used.any():
+        position = {cve: i for i, cve in enumerate(rows["cve_id"])}
+        used_rows = lm_rows[lm_used[idx]]
+        means = landmark_model.features(landmark_train).mean()
+        texts = reasons_for_rows(
+            landmark_model, used_rows, means, used_rows[NUMERIC_COLUMN], LANDMARK_DAYS
+        )
+        for cve, text in zip(used_rows["cve_id"], texts, strict=True):
+            reasons[position[cve]] = text
+    for n in range(3):
+        out[f"reason_{n + 1}"] = [text[n] if len(text) > n else None for text in reasons]
+    repos = f"poc_repos_by_L{LANDMARK_DAYS}"
+    out[repos] = pd.to_numeric(out[repos]).astype("Int64")
+    out["known_kev"] = out["known_kev"].astype(bool)
+    return out.reset_index(drop=True)
 
 
 def build_timing_scores(
@@ -199,11 +382,16 @@ def write_atomically(path, write):
         raise
 
 
-def export_scores(records, output_path, model, score_semantics, extra=None):
-    """Write one scores CSV and a metadata JSON next to it. Returns the counts per status."""
+def export_scores(records, output_path, model, score_semantics, extra=None, extra_columns=None):
+    """Write one scores CSV and a metadata JSON next to it. Returns the counts per status.
+
+    extra_columns: a table in the records' order, added after the Score columns.
+    """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     frame = scores_to_frame(records)
+    if extra_columns is not None:
+        frame = pd.concat([frame, extra_columns.reset_index(drop=True)], axis=1)
     write_atomically(output_path, lambda stream: frame.to_csv(stream, index=False))
 
     counts = {state.value: int((frame["status"] == state.value).sum()) for state in ScoreStatus}
@@ -229,7 +417,7 @@ def export_scores(records, output_path, model, score_semantics, extra=None):
             "median": float(available.median()) if len(available) else None,
             "max": float(available.max()) if len(available) else None,
         },
-        "output_columns": SCORE_COLUMNS,
+        "output_columns": list(frame.columns),
         **(extra or {}),
     }
     metadata_path = output_path.with_suffix(output_path.suffix + ".metadata.json")
@@ -286,7 +474,17 @@ def main(settings=None, decision_time=None, snapshot_date=SNAPSHOT_DATE, trained
         )
     trained_through = trained_through or start_of_day(min(decision_day, SNAPSHOT_DATE))
 
-    model = fit_scoring_model(table, trained_through)
+    train = scoring_train(table, trained_through)
+    model = fit_cox(train)
+    listings_path = settings.data_processed / PROCESSED_SUBFOLDER / LISTINGS_FILE_NAME
+    if listings_path.exists():
+        listings = read_listings(listings_path)
+        landmark_model, landmark_train = fit_landmark_scoring_model(
+            table, trained_through, listings
+        )
+    else:
+        warnings.warn(f"{listings_path} not found: no L7 forecast", stacklevel=2)
+        listings, landmark_model, landmark_train = None, None, None
     raw = build_timing_scores(
         table,
         model,
@@ -295,10 +493,35 @@ def main(settings=None, decision_time=None, snapshot_date=SNAPSHOT_DATE, trained
         snapshot_date=snapshot_date,
     )
     ranked = percentile_scores(raw, trained_through)
+    extra_columns = build_extra_columns(
+        table,
+        raw,
+        decision_time,
+        model,
+        train,
+        landmark_model,
+        landmark_train,
+        listings,
+        trained_through,
+    )
+    landmark_info = {
+        "extra_columns": EXTRA_SEMANTICS,
+        "landmark_model_version": landmark_model_version(trained_through)
+        if landmark_model is not None
+        else None,
+        "landmark_train_rows": landmark_model.train_rows if landmark_model else None,
+        "landmark_train_events": landmark_model.train_events if landmark_model else None,
+        "landmark_train_max_follow_up_days": landmark_model.train_max_follow_up
+        if landmark_model
+        else None,
+        "poc_listings_file": LISTINGS_FILE_NAME if listings is not None else None,
+    }
 
     output_dir = settings.outputs / PROCESSED_SUBFOLDER
     raw_path, output_path = output_dir / RAW_OUTPUT_FILE, output_dir / OUTPUT_FILE
-    counts = export_scores(raw, raw_path, model, RAW_SEMANTICS)
+    counts = export_scores(
+        raw, raw_path, model, RAW_SEMANTICS, extra=landmark_info, extra_columns=extra_columns
+    )
     export_scores(
         ranked,
         output_path,
@@ -309,7 +532,9 @@ def main(settings=None, decision_time=None, snapshot_date=SNAPSHOT_DATE, trained
             "source_model_version": raw[0].model_version if raw else None,
             "percentile_population": counts[ScoreStatus.AVAILABLE.value],
             "percentile_definition": "rank / N, average ranks for ties, in (0, 1]",
+            **landmark_info,
         },
+        extra_columns=extra_columns,
     )
     print_summary(raw, counts, model)
     print()

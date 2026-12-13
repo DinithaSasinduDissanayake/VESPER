@@ -161,6 +161,14 @@ def mark_deleted(listings, snapshot_pairs):
     return listings.assign(in_snapshot=[key in snapshot_pairs for key in keys])
 
 
+def read_listings(path):
+    """The cached (CVE, repo) listings written by landmark_checks.py, dates as UTC."""
+    listings = pd.read_csv(path)
+    for column in ("first_listed", "created_at"):
+        listings[column] = pd.to_datetime(listings[column], format="ISO8601", utc=True)
+    return listings
+
+
 def as_known_repos(listings):
     """The listings as a repo table for poc_features_at: a repo is known from the
     day nomi-sec first listed it, deleted or not. Forks are left out, as in the

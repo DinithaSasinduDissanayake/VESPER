@@ -12,6 +12,13 @@ from lifelines import KaplanMeierFitter
 from vesper.components.b_survival.cox_model import PENALIZER, fit_cox
 from vesper.components.b_survival.evaluate import OUTPUT_SUBFOLDER
 from vesper.components.b_survival.features import NUMERIC_COLUMN, drop_missing_cvss
+from vesper.components.b_survival.reasons import (
+    EXPLOIT_AT_PUBLICATION,
+    FEATURE_LABELS,  # noqa: F401 (kept importable from here)
+    cwe_sentence,
+    factor_label,  # noqa: F401 (used by the live API)
+    factors,
+)
 from vesper.components.b_survival.score_export import (
     COHORT,
     HORIZON_DAYS,
@@ -53,11 +60,6 @@ RETROSPECTIVE_NOTE = (
     "decision time. Model training, KEV outcomes and exploit dates are cut at the "
     "decision time."
 )
-
-FEATURE_LABELS = {
-    "cvss_score_std": "CVSS base score",
-    "exploit_at_publication": "Public exploit on publication day",
-}
 
 
 # ---------------------------------------------------------------------------
@@ -112,37 +114,10 @@ def number(value, digits=6):
     return None if value is None or pd.isna(value) else round(float(value), digits)
 
 
-def factor_label(feature):
-    if feature in FEATURE_LABELS:
-        return FEATURE_LABELS[feature]
-    if feature.startswith("cwe="):
-        return feature.removeprefix("cwe=")
-    name, _, level = feature.partition("=")
-    return f"{name.removeprefix('cvss_').replace('_', ' ').capitalize()}: {level.lower()}"
-
-
 def top_factors(scored, row):
     """The features that move this CVE's relative risk most, against an average
     train CVE: coef x (value - train mean), with the hazard ratio exp(coef)."""
-    features = scored.model.features(row).iloc[0]
-    params = scored.model.fitter.params_
-    factors = []
-    for feature, coef in params.items():
-        value = float(features[feature])
-        effect = float(coef) * (value - float(scored.feature_means[feature]))
-        if feature != "cvss_score_std" and value == 0:
-            continue  # a dummy that is off says nothing about this CVE
-        factors.append(
-            {
-                "feature": feature,
-                "label": factor_label(feature),
-                "value": round(value, 4),
-                "hazard_ratio": round(float(np.exp(coef)), 4),
-                "log_effect": round(effect, 4),
-            }
-        )
-    factors.sort(key=lambda factor: -abs(factor["log_effect"]))
-    return factors[:TOP_FACTORS]
+    return factors(scored.model, row, scored.feature_means)[:TOP_FACTORS]
 
 
 def survival_curve(scored, row, age):
@@ -418,6 +393,20 @@ def known(value):
     return bool(value) and str(value).strip().lower() not in {"n/a", "na", "-", "unknown"}
 
 
+def affected_vendor_product(cve):
+    """(vendor, product) of the first CNA "affected" entry that names either, from one
+    raw NVD record; None for a missing or placeholder value."""
+    affected = [
+        item
+        for block in cve.get("affected", [])
+        for item in block.get("affectedData", [])
+        if known(item.get("vendor")) or known(item.get("product"))
+    ]
+    first = affected[0] if affected else {}
+    vendor, product = first.get("vendor"), first.get("product")
+    return (vendor if known(vendor) else None, product if known(product) else None)
+
+
 def load_nvd_info(nvd_dir, table, cve_ids):
     """Vendor, product and a short description per CVE, from the raw NVD files.
 
@@ -439,16 +428,10 @@ def load_nvd_info(nvd_dir, table, cve_ids):
             if cve["id"] not in wanted:
                 continue
             english = [d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"]
-            affected = [
-                item
-                for block in cve.get("affected", [])
-                for item in block.get("affectedData", [])
-                if known(item.get("vendor")) or known(item.get("product"))
-            ]
-            first = affected[0] if affected else {}
+            vendor, product = affected_vendor_product(cve)
             info[cve["id"]] = {
-                "vendor": first.get("vendor") if known(first.get("vendor")) else None,
-                "product": first.get("product") if known(first.get("product")) else None,
+                "vendor": vendor,
+                "product": product,
                 "description": short_text(english[0]) if english else None,
             }
     return info
@@ -485,7 +468,7 @@ def plain_reasons(detail, ratio):
         reasons.append(reason)
     exploits = [item for item in detail["evidence"] if item["kind"] == "exploit"]
     if any(f["feature"] == "exploit_at_publication" for f in detail["factors"]):
-        reasons.append("Public exploit code was available on the day it was published.")
+        reasons.append(EXPLOIT_AT_PUBLICATION)
     elif exploits:
         reasons.append(f"Public exploit code appeared on {exploits[0]['date']}.")
     cvss = detail["cvss"]
@@ -497,9 +480,7 @@ def plain_reasons(detail, ratio):
         f for f in detail["factors"] if f["feature"].startswith("cwe=") and f["hazard_ratio"] > 1.1
     ]
     if raising:
-        reasons.append(
-            f"Its weakness type ({raising[0]['label']}) is attacked more often than average."
-        )
+        reasons.append(cwe_sentence(raising[0]["label"]))
     return reasons[:4]
 
 
