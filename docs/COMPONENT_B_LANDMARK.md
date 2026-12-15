@@ -144,5 +144,28 @@ The as-known top 100 contains 81 misses (`checks/top200_L7_asknown.csv`), and th
 - **Few hits.** P@100 rests on 17 hits (snapshot) to 19 hits (as-known), so its intervals are wide. P@50 moves from 0.26 to 0.19 between the two versions.
 - **KEV is a lower bound.** KEV lists only exploitation that CISA has confirmed. Some "misses" may in fact be exploited.
 - **"First" is measured only against Exploit-DB and KEV.** Vendor advisories, news and scanner signatures were not checked.
-- **Vendor and product names are a heuristic.** In the top-20 tables they are chosen from the NVD CPE list, preferring the product named in the description.
+- **Vendor and product names are a heuristic.** They come from the CNA "affected" entry whose product the description names, else the CPE whose product it names, else the first CNA entry. NVD lists downstream products too, so the description decides. OpenSSH CVE-2024-6387 therefore shows as OpenBSD / OpenSSH, not Red Hat.
 - **Only L7 at the main cut-off has an as-known version.** The other cut-offs, L0, the reverse-causation check and the hazard ratios use the snapshot data.
+
+## 8. Calibration (post_kev, 2024-07-01)
+
+The score export gives each CVE a 30, 90 and 365-day risk from both models (`d0_risk_*`, `lm_risk_*`). Both are conditional on the CVE's age at the decision day: the chance of a KEV listing in the next h days, given none so far. We checked whether these numbers can be read as probabilities (`calibration/calibration_summary.csv`, `calibration_bins.csv`, `reliability.png`).
+
+The test CVEs are binned into deciles and a top-1% bin by predicted risk. Observed = 1 − Kaplan-Meier at h; expected = the sum of the predicted risks. The calibration slope is a Cox fit on the log of the predicted risk; 1 means well spread. The intervals are bootstrap 95% intervals. The L7 risk is counted from day 7, as in Section 3.
+
+| Model | h (days) | Expected | Observed | E/O [95% CI] | Slope [95% CI] |
+|---|---|---|---|---|---|
+| Day-0 Cox | 30 | 89.0 | 124 | 0.72 [0.61–0.87] | 3.68 [3.15–4.21] |
+| Day-0 Cox | 90 | 107.8 | 154 | 0.70 [0.60–0.82] | |
+| Day-0 Cox | 365 | 151.6 | 191 | 0.79 [0.69–0.92] | |
+| L7 as-known | 30 | 23.8 | 37 | 0.64 [0.48–0.93] | 1.27 [1.15–1.38] |
+| L7 as-known | 90 | 42.9 | 58 | 0.74 [0.59–1.01] | |
+| L7 as-known | 365 | 82.6 | 93 | 0.89 [0.73–1.10] | |
+
+The slope is one number per model, so it is given once.
+
+- **Too few listings.** Both models predict 11–36% fewer KEV listings than happened (E/O below 1).
+- **Too flat.** Both slopes are above 1. The top-ranked CVEs are under-estimated several times over: in the top 1% the observed 30-day rate is 4 times the prediction for day-0 and 9 times for L7. The low deciles are over-estimated, but they hold few events.
+- **The ranking is not affected.** The C-index and P@k in Section 3 measure the order, not the level.
+
+**The risk columns are ranking scores, not probabilities.** The export metadata says so (`calibration` in `b_exploit_timing_scores.csv.metadata.json`), and the frontend is to show High / Medium / Low levels instead of percentages. Recalibration, for example with the slope above, is future work.

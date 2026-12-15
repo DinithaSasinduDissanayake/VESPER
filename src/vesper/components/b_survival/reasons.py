@@ -52,6 +52,8 @@ def factors(model, row, feature_means):
 
 
 EXPLOIT_AT_PUBLICATION = "Public exploit code was available on the day it was published."
+# The reason given when no factor has a positive effect
+NO_RAISING_FACTOR = "No single factor raises the risk above average"
 
 
 def cwe_sentence(label):
@@ -84,9 +86,10 @@ def factor_sentence(factor, cvss=None, landmark=7):
 
 
 def top_reasons(factor_list, cvss=None, landmark=7, n=3):
-    """Up to n sentences, from the factors that raise the risk most."""
+    """Up to n sentences, from the factors that raise the risk most
+    ([NO_RAISING_FACTOR] when none does)."""
     raising = [f for f in factor_list if f["log_effect"] > 0]
-    return [factor_sentence(f, cvss, landmark) for f in raising[:n]]
+    return [factor_sentence(f, cvss, landmark) for f in raising[:n]] or [NO_RAISING_FACTOR]
 
 
 def reasons_for_rows(model, rows, feature_means, cvss=None, landmark=7, n=3):
@@ -120,5 +123,5 @@ def reasons_for_rows(model, rows, feature_means, cvss=None, landmark=7, n=3):
             sentences.append(factor_sentence(factor, cvss[i], landmark))
             if len(sentences) == n:
                 break
-        result.append(sentences)
+        result.append(sentences or [NO_RAISING_FACTOR])
     return result

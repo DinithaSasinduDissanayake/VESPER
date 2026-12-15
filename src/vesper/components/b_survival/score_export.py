@@ -13,7 +13,11 @@ import pandas as pd
 
 from vesper.components.b_survival.cox_model import fit_cox
 from vesper.components.b_survival.features import NUMERIC_COLUMN, drop_missing_cvss
-from vesper.components.b_survival.landmark import build_landmark, landmark_features
+from vesper.components.b_survival.landmark import (
+    LANDMARK_SUBFOLDER,
+    build_landmark,
+    landmark_features,
+)
 from vesper.components.b_survival.landmark_model import fit_landmark_cox
 from vesper.components.b_survival.poc_history import (
     LISTINGS_FILE_NAME,
@@ -101,6 +105,24 @@ EXTRA_SEMANTICS = {
     "(coef x (value - train mean)); from the L7 model when it is used, else day-0.",
     "poc_repos_by_L7, days_since_first_poc_at_L7": "The L7 PoC inputs (as-known).",
 }
+LANDMARK_CONDITIONING = (
+    "lm_risk_<h>d is conditional on the CVE's current age, like d0_risk_<h>d: the chance "
+    "of a KEV listing in the next h days from the decision day, given none so far. It is "
+    "not counted from day 7, except for a CVE that is exactly 7 days old."
+)
+LISTINGS_DEPENDENCY = (
+    "The L7 columns need the as-known GitHub PoC listings cache "
+    "data/processed/b_survival/github_poc_listings.csv (written by landmark_checks.py from "
+    "the nomi-sec history; gitignored). Without it the export warns and gives day-0 only. "
+    "Listings dated on or after the decision time are ignored."
+)
+CALIBRATION_NOTE = (
+    "d0_risk_* and lm_risk_* are ranking scores, not probabilities. On the post_kev "
+    "2024-07-01 test set both models predict fewer KEV listings than happened "
+    "(expected/observed below 1) and are too flat (calibration slope above 1): the "
+    "top-ranked CVEs are under-estimated several times over."
+)
+CALIBRATION_FILE_PARTS = (LANDMARK_SUBFOLDER, "calibration", "calibration_summary.csv")
 
 
 def start_of_day(day):
@@ -153,8 +175,17 @@ def build_extra_columns(
     landmark_train=None,
     listings=None,
     trained_through=None,
+    *,
+    d0_means=None,
+    lm_means=None,
+    repos=None,
 ):
-    """The EXTRA_COLUMNS for the records of build_timing_scores, in the same order."""
+    """The EXTRA_COLUMNS for the records of build_timing_scores, in the same order.
+
+    d0_means, lm_means and repos may be given to skip recomputing them (the API
+    scores one CVE at a time): the train feature means of each model, and
+    known_repos(listings, decision_time).
+    """
     decision = pd.Timestamp(decision_time).tz_convert("UTC")
     rows = table[table["published_at"] < decision].reset_index(drop=True)
     if list(rows["cve_id"]) != [r.cve_id for r in records]:
@@ -189,6 +220,8 @@ def build_extra_columns(
     lm_status[young] = ScoreStatus.ABSTAINED.value
     lm_reason[young] = REASON_TOO_YOUNG
     old_enough = candidates & ~young
+    if landmark_model is not None and old_enough.any() and repos is None:
+        repos = known_repos(listings, decision)
     if landmark_model is None:
         lm_status[old_enough] = ScoreStatus.ABSTAINED.value
         lm_reason[old_enough] = REASON_NO_LANDMARK
@@ -199,7 +232,7 @@ def build_extra_columns(
     if old_enough.any():
         lm_rows = rows[old_enough].copy()
         lm_rows = pd.concat(
-            [lm_rows, landmark_features(lm_rows, LANDMARK_DAYS, known_repos(listings, decision))],
+            [lm_rows, landmark_features(lm_rows, LANDMARK_DAYS, repos)],
             axis=1,
         )
         since = (age[old_enough] - LANDMARK_DAYS).astype(float)
@@ -231,14 +264,14 @@ def build_extra_columns(
     d0_only = available & ~lm_used
     if d0_only.any():
         d0_rows = rows[d0_only]
-        means = model.features(train).mean()
+        means = model.features(train).mean() if d0_means is None else d0_means
         texts = reasons_for_rows(model, d0_rows, means, d0_rows[NUMERIC_COLUMN])
         for i, text in zip(np.flatnonzero(d0_only), texts, strict=True):
             reasons[i] = text
     if lm_used.any():
         position = {cve: i for i, cve in enumerate(rows["cve_id"])}
         used_rows = lm_rows[lm_used[idx]]
-        means = landmark_model.features(landmark_train).mean()
+        means = landmark_model.features(landmark_train).mean() if lm_means is None else lm_means
         texts = reasons_for_rows(
             landmark_model, used_rows, means, used_rows[NUMERIC_COLUMN], LANDMARK_DAYS
         )
@@ -438,6 +471,35 @@ PERCENTILE_SEMANTICS = (
 )
 
 
+def calibration_info(settings):
+    """The calibration note, with the E/O ratio and slope of landmark_calibration.py
+    when its summary file exists."""
+    path = settings.outputs.joinpath(PROCESSED_SUBFOLDER, *CALIBRATION_FILE_PARTS)
+    info = {"note": CALIBRATION_NOTE, "source_file": None, "rows": []}
+    if not path.is_file():
+        return info
+    summary = pd.read_csv(path)
+    info["source_file"] = "/".join(CALIBRATION_FILE_PARTS)
+
+    def pair(low, high):
+        return [round(float(low), 3), round(float(high), 3)]
+
+    for row in summary.itertuples():
+        info["rows"].append(
+            {
+                "model": row.model,
+                "horizon_days": int(row.horizon_days),
+                "expected_events": round(float(row.expected_events), 1),
+                "observed_events": int(round(row.observed_events)),
+                "expected_observed_ratio": round(float(row.expected_observed_ratio), 3),
+                "ratio_ci": pair(row.ratio_ci_lower, row.ratio_ci_upper),
+                "calibration_slope": round(float(row.calibration_slope), 3),
+                "slope_ci": pair(row.slope_ci_lower, row.slope_ci_upper),
+            }
+        )
+    return info
+
+
 def print_summary(raw, counts, model):
     print()
     print(f"Model: {raw[0].model_version if raw else '-'}")
@@ -515,6 +577,9 @@ def main(settings=None, decision_time=None, snapshot_date=SNAPSHOT_DATE, trained
         if landmark_model
         else None,
         "poc_listings_file": LISTINGS_FILE_NAME if listings is not None else None,
+        "landmark_conditioning": LANDMARK_CONDITIONING,
+        "listings_dependency": LISTINGS_DEPENDENCY,
+        "calibration": calibration_info(settings),
     }
 
     output_dir = settings.outputs / PROCESSED_SUBFOLDER

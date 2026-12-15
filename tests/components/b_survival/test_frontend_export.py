@@ -319,3 +319,55 @@ def test_known_rejects_placeholder_vendor_names():
     assert not known("n/a")
     assert not known("")
     assert not known(None)
+
+
+# --- Forecast block: the score export's numbers, landmark and curves --------------
+
+
+def poc_listings(table, seed=3):
+    """A GitHub PoC listed 0-5 days after publication for half the CVEs with CVSS >= 8.8."""
+    rng = np.random.default_rng(seed)
+    rows = [
+        (row.cve_id, row.published_at + pd.Timedelta(days=int(rng.integers(0, 6))))
+        for row in table.itertuples()
+        if row.cvss_base_score >= 8.8 and rng.random() < 0.5
+    ]
+    listings = pd.DataFrame(rows, columns=["cve_id", "first_listed"])
+    listings["created_at"] = listings["first_listed"]
+    listings["fork"] = False
+    return listings
+
+
+def test_every_current_cve_has_a_forecast_with_the_export_numbers(document, table):
+    current = document["cves"]["current"]
+    kev_id = table.loc[0, "cve_id"]  # listed in KEV on 2026-09-05, before the decision
+    assert current[kev_id]["forecast"]["known_kev"] is True
+    assert current[kev_id]["forecast"]["curves"] is None
+    for detail in current.values():
+        forecast = detail["forecast"]
+        if detail["status"] != "available":
+            continue
+        assert forecast["d0_risk"]["30"] == pytest.approx(detail["raw_30d"], rel=1e-6)
+        assert forecast["curves"]["day0"][0] == [0, 1.0]
+        assert forecast["curves"]["L7"] is None  # no listings given
+        assert forecast["landmark"]["landmark_used"] == "none"
+        assert 1 <= len(forecast["reasons"]) <= 3
+    assert "conditional on the CVE's current age" in document["meta"]["forecast_note"]
+    assert "not probabilities" in document["meta"]["calibration_note"]
+
+
+def test_with_the_listings_the_current_cves_get_the_l7_forecast(table, exploits, tmp_path):
+    write_model_outputs(tmp_path)
+    document = build_export(
+        table, exploits, tmp_path, [table.loc[0, "cve_id"]], listings=poc_listings(table)
+    )
+    assert document["meta"]["landmark_model_version"].startswith("b_survival-landmark7-asknown-")
+    used = [
+        d["forecast"]
+        for d in document["cves"]["current"].values()
+        if d["forecast"]["landmark"] and d["forecast"]["landmark"]["landmark_used"] == "L7"
+    ]
+    assert used
+    for forecast in used:
+        assert forecast["curves"]["L7"][0] == [7, 1.0]
+        assert 0 < forecast["landmark"]["lm_risk"]["30"] < 1

@@ -22,6 +22,7 @@ from vesper.components.b_survival.score_export import (
     build_timing_scores,
     export_scores,
     fit_landmark_scoring_model,
+    known_repos,
     landmark_model_version,
     main,
     percentile_scores,
@@ -303,3 +304,55 @@ def test_main_without_listings_gives_day0_only(table, tmp_path):
     assert (frame["landmark_used"] == "none").all()
     assert frame["lm_risk_30d"].isna().all()
     assert frame["d0_risk_30d"].notna().any()
+
+
+def test_the_metadata_records_the_conditioning_listings_and_calibration(table, listings, tmp_path):
+    settings = load_settings(tmp_path)
+    write_table(table, settings)
+    listings.to_csv(settings.data_processed / "b_survival" / "github_poc_listings.csv", index=False)
+    calibration = settings.outputs / "b_survival" / "landmark" / "calibration"
+    calibration.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "model": "day0_cox",
+                "horizon_days": 30,
+                "expected_events": 89.03,
+                "observed_events": 124.0,
+                "expected_observed_ratio": 0.718,
+                "ratio_ci_lower": 0.61,
+                "ratio_ci_upper": 0.87,
+                "calibration_slope": 3.68,
+                "slope_ci_lower": 3.15,
+                "slope_ci_upper": 4.21,
+            }
+        ]
+    ).to_csv(calibration / "calibration_summary.csv", index=False)
+
+    path = main(settings, decision_time=DECISION)
+
+    metadata = json.loads(path.with_name(path.name + ".metadata.json").read_text())
+    assert "conditional on the CVE's current age" in metadata["landmark_conditioning"]
+    assert "github_poc_listings.csv" in metadata["listings_dependency"]
+    assert "ranking scores, not probabilities" in metadata["calibration"]["note"]
+    row = metadata["calibration"]["rows"][0]
+    assert row["expected_observed_ratio"] == 0.718
+    assert row["slope_ci"] == [3.15, 4.21]
+
+
+def test_precomputed_means_and_repos_give_the_same_columns(scored, table, listings):
+    extra = build_extra_columns(
+        table,
+        scored["records"],
+        DECISION,
+        scored["model"],
+        scored["train"],
+        scored["landmark_model"],
+        scored["landmark_train"],
+        None,
+        DECISION,
+        d0_means=scored["model"].features(scored["train"]).mean(),
+        lm_means=scored["landmark_model"].features(scored["landmark_train"]).mean(),
+        repos=known_repos(listings, DECISION),
+    )
+    pd.testing.assert_frame_equal(extra.set_index(scored["extra"].index), scored["extra"])

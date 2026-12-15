@@ -178,10 +178,11 @@ def vendor_label(vendor, product):
 def vendor_products(nvd_dir, cve_ids):
     """{cve_id: (vendor / product, short description)} from the raw NVD files.
 
-    Vendor and product come from the CNA "affected" data, the same source as the
-    frontend export (frontend_export.affected_vendor_product), not from the CPEs:
-    NVD lists every affected CPE, downstream products included, and escaped
-    names such as erlang/otp were split wrongly.
+    Vendor and product come from frontend_export.affected_vendor_product, as in
+    the frontend: the CNA "affected" entry whose product the description names,
+    else the CPE whose product it names (else the first CPE, else the first CNA
+    entry). NVD lists every affected CPE and CNA product, downstream ones included,
+    so the description decides.
     """
     wanted, found = set(cve_ids), {}
     for path in sorted(nvd_dir.glob("nvd_*.json.gz"), reverse=True):
