@@ -1,5 +1,5 @@
 // Plain SVG charts for the Exploit timing views (no chart library).
-import { bandLabel } from './format'
+import { axisPercent, bandLabel, zoomedDomain } from './format'
 import type { Band } from './types'
 
 const WIDTH = 480
@@ -23,9 +23,11 @@ type LineChartProps = {
   zoomNote?: string
   // Optional second line, drawn dashed, with a legend (same x values as points)
   compare?: { points: [x: number, y: number][]; label: string; mainLabel: string }
+  // Optional vertical marker, e.g. today on a since-publication axis
+  marker?: { x: number; label: string }
 }
 
-export function LineChart({ points, xLabel, yLabel, yDomain, formatY, title, zoomNote, compare }: LineChartProps) {
+export function LineChart({ points, xLabel, yLabel, yDomain, formatY, title, zoomNote, compare, marker }: LineChartProps) {
   if (points.length < 2) return null
   const xMin = points[0][0]
   const xMax = points[points.length - 1][0]
@@ -35,6 +37,9 @@ export function LineChart({ points, xLabel, yLabel, yDomain, formatY, title, zoo
   const toPath = (line: [number, number][]) =>
     line.map(([px, py], i) => `${i ? 'L' : 'M'}${x(px).toFixed(1)},${y(py).toFixed(1)}`).join(' ')
   const path = toPath(points)
+  const comparePoints = compare?.points.filter(([px]) => px >= xMin && px <= xMax) ?? []
+  const showMarker = marker !== undefined && marker.x >= xMin && marker.x <= xMax
+  const markerLeft = showMarker && x(marker.x) > PAD.left + PLOT_W * 0.75 // label on the left near the right edge
 
   return (
     <figure className="flex flex-col gap-1">
@@ -68,10 +73,30 @@ export function LineChart({ points, xLabel, yLabel, yDomain, formatY, title, zoo
           y2={HEIGHT - PAD.bottom}
           className="stroke-muted-foreground"
         />
-        {compare && (
-          <path d={toPath(compare.points)} fill="none" strokeWidth={2} strokeDasharray="5 4" className="stroke-muted-foreground" />
+        {comparePoints.length > 1 && (
+          <path d={toPath(comparePoints)} fill="none" strokeWidth={2} strokeDasharray="5 4" className="stroke-muted-foreground" />
         )}
         <path d={path} fill="none" strokeWidth={2} className="stroke-foreground" />
+        {showMarker && (
+          <g>
+            <line
+              x1={x(marker.x)}
+              x2={x(marker.x)}
+              y1={PAD.top}
+              y2={HEIGHT - PAD.bottom}
+              strokeDasharray="2 3"
+              className="stroke-red-600 dark:stroke-red-400"
+            />
+            <text
+              x={x(marker.x) + (markerLeft ? -4 : 4)}
+              y={PAD.top + 12}
+              textAnchor={markerLeft ? 'end' : 'start'}
+              className="fill-red-700 text-[12px] dark:fill-red-400"
+            >
+              {marker.label}
+            </text>
+          </g>
+        )}
         <text x={PAD.left + PLOT_W / 2} y={HEIGHT - 6} textAnchor="middle" className="fill-foreground text-[13px]">
           {xLabel}
         </text>
@@ -83,7 +108,7 @@ export function LineChart({ points, xLabel, yLabel, yDomain, formatY, title, zoo
           {yLabel}
         </text>
       </svg>
-      {compare && (
+      {compare && comparePoints.length > 1 && (
         <figcaption className="flex flex-wrap gap-4 text-sm text-muted-foreground">
           <span>━ {compare.mainLabel}</span>
           <span>╌ {compare.label}</span>
@@ -126,5 +151,34 @@ export function BandsChart({ bands }: { bands: Band[] }) {
         )
       })}
     </svg>
+  )
+}
+
+type Curve = [day: number, survival: number][]
+
+// One CVE's S(t): the chance of not yet being in KEV by each day since publication.
+// The day-0 forecast is the main line; the L7 (day-7) forecast is dashed when it is used.
+export function SurvivalChart({ curves }: { curves: { age_days: number; day0: Curve; L7: Curve | null } }) {
+  const lastDay = curves.day0[curves.day0.length - 1]?.[0] ?? 0
+  const l7 = curves.L7?.filter(([d]) => d <= lastDay) ?? []
+  const [low, high] = zoomedDomain([...curves.day0, ...l7].map(([, s]) => s))
+  const domain: [number, number] = [low < 0.02 ? 0 : low, high] // start at 0 when it is nearly there
+  const formatY = axisPercent(domain)
+  return (
+    <LineChart
+      points={curves.day0}
+      compare={
+        l7.length > 1
+          ? { points: l7, label: 'Updated forecast (day 7)', mainLabel: 'Forecast at publication (day 0)' }
+          : undefined
+      }
+      marker={{ x: curves.age_days, label: `today (day ${curves.age_days})` }}
+      title="Chance of not yet being in KEV, by days since publication"
+      xLabel="Days since publication"
+      yLabel="chance of not yet in KEV"
+      yDomain={domain}
+      formatY={formatY}
+      zoomNote={domain[0] > 0 ? `The axis starts at ${formatY(domain[0])}, not 0.` : undefined}
+    />
   )
 }

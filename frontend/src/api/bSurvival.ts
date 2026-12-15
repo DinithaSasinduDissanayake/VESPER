@@ -21,23 +21,63 @@ export type Driver = {
   effect: number // coef × (value − average): + raises risk, − lowers it
 }
 
+export type Level = 'High' | 'Medium' | 'Low'
+export type Horizon = '30' | '90' | '365'
+// null: the window runs past the longest training follow-up (no extrapolation)
+export type Risks = Record<Horizon, number | null>
+
 export type Estimate = {
-  curve: Point[] // chance of a KEV listing by each day since publication
-  by_day: Record<'30' | '90' | '365', number>
+  curve: Point[] // day-0 model: chance of a KEV listing by each day since publication
+  by_day: Risks // chance of a listing in the next 30/90/365 days, given none so far
+  by_day_from_age: number
   relative_risk: number
-  percentile: number // share of eligible CVEs with a lower or equal risk
-  band: 'High' | 'Medium' | 'Low'
+  percentile: number | null // the CSV score: day-0 30-day percentile among available CVEs
+  band: Level | null // level from the day-0 percentile
   drivers: Driver[]
 }
 
+export type Landmark = {
+  landmark_used: 'L7' | 'none'
+  lm_status: CheckStatus
+  lm_reason: string | null
+  lm_risk: Risks
+  lm_model_version: string | null
+  poc_repos_by_L7: number | null
+  days_since_first_poc_at_L7: number | null
+}
+
+export type Curves = {
+  age_days: number
+  day0: Point[] // S(t): chance of not being listed by day t, from day 0
+  L7: Point[] | null // S(t) given not listed by day 7, from day 7; null when L7 is not used
+}
+
+export type CheckStatus = 'available' | 'abstained' | 'already_exploited' | 'not_eligible'
+export type LevelSource = 'day0' | 'L7'
+
 export type CveCheck = {
   cve_id: string | null
-  status: 'available' | 'already_exploited' | 'not_eligible'
+  status: CheckStatus
   reason: string | null
   published?: string
   age_days?: number
   features: Features | null
+  known_kev: boolean
+  kev_date: string | null
+  score: number | null
   estimate: Estimate | null
+  landmark: Landmark | null
+  reasons: string[]
+  curves: Curves | null
+  // The level shown: from L7 when it is used, else day-0
+  level?: Level | null
+  level_source?: LevelSource | null
+  level_percentile?: number | null
+  rank?: number | null
+  rank_of?: number | null
+  lm_percentile_30?: number | null
+  first_poc_date?: string | null
+  first_exploitdb_date?: string | null // first Exploit-DB entry before the decision time
   population: { label: string; curve: Point[] }
   trained_through: string
   note: string
@@ -49,7 +89,7 @@ export type PlanRow = {
   status: CveCheck['status']
   reason: string | null
   p_before_deadline: number | null
-  band: Estimate['band'] | null
+  band: Level | null
   main_driver: string | null
   patch_first: boolean
 }
@@ -60,6 +100,8 @@ export type ModelInfo = {
   train_events: number
   levels: Record<string, string[]>
   top_cwes: string[]
+  load_seconds?: number | null
+  landmark: { model_version: string; train_rows: number; train_events: number } | null
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {

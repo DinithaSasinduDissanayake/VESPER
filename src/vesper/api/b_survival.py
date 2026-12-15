@@ -1,10 +1,21 @@
-"""FastAPI endpoints for Component B: live exploit-timing estimates from the Cox model."""
+"""FastAPI endpoints for Component B: live exploit-timing estimates.
+
+GET /cve/{id} gives the same numbers as the score export CSV
+(b_exploit_timing_scores.csv): it runs the export's own functions
+(build_timing_scores, build_extra_columns) on that one CVE, with the same models,
+train means and as-known GitHub PoC listings. So:
+  score          the 30-day percentile among the available CVEs (the CSV score)
+  by_day         d0_risk_30d/90d/365d: day-0 Cox, conditional on the CVE's age
+  landmark       landmark_used, lm_status, lm_reason, lm_risk_* (L7, as-known PoC)
+  reasons        reason_1..3
+"""
 
 from __future__ import annotations
 
 import re
 import threading
 import time
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -15,21 +26,22 @@ from vesper.config import load_settings
 
 router = APIRouter(prefix="/api/b", tags=["Component B"])
 
-CURVE_DAYS = 365  # the curve runs from publication day 0 to day 365
+CURVE_DAYS = 365  # the curves run from publication day 0 to at least day 365
 CURVE_STEP = 5  # one point every 5 days
 REPORT_DAYS = (30, 90, 365)
 TOP_DRIVERS = 5
 NOTE = (
     "Model-based estimate of being added to CISA KEV (a public record of exploitation), "
-    "not a certainty. Checked as a ranking, not yet as a calibrated probability."
+    "not a certainty. A ranking score, not a calibrated probability: on held-out data the "
+    "model predicts too few listings and under-estimates the top-ranked CVEs."
 )
 CVE_PATTERN = re.compile(r"^CVE-\d{4}-\d{4,}$")
-_state: dict = {}  # filled once: the fitted model and the CVE table
+_state: dict = {}  # filled once: the fitted models and the CVE table
 _load_lock = threading.Lock()  # a request waits for a load already in progress
 
 
 # ---------------------------------------------------------------------------
-# Loading: fit the Cox model once (about 15 s) and keep it in memory
+# Loading: fit both models once and keep them in memory
 # ---------------------------------------------------------------------------
 
 
@@ -41,13 +53,22 @@ def _get_state() -> dict:
     return _state
 
 
-def _load() -> dict:
-    """Read the survival table and fit B's scoring model, as score_export does."""
-    from vesper.components.b_survival.score_export import fit_scoring_model, start_of_day
+def _load(settings=None, trained_through=None) -> dict:
+    """Read the survival table and the PoC listings and fit B's models, as
+    score_export.main does (same train rows, same decision time)."""
+    from vesper.components.b_survival.frontend_export import EXPLOITDB_FILE, load_exploits
+    from vesper.components.b_survival.poc_history import LISTINGS_FILE_NAME, read_listings
+    from vesper.components.b_survival.score_export import (
+        fit_landmark_scoring_model,
+        fit_scoring_model,
+        start_of_day,
+    )
     from vesper.components.b_survival.split_data import load_survival_table
     from vesper.components.b_survival.study_design import PROCESSED_SUBFOLDER, SNAPSHOT_DATE
 
-    path = load_settings().data_processed / PROCESSED_SUBFOLDER / "survival_table.csv"
+    settings = settings or load_settings()
+    folder = settings.data_processed / PROCESSED_SUBFOLDER
+    path = folder / "survival_table.csv"
     if not path.is_file():
         raise HTTPException(
             status_code=503,
@@ -56,31 +77,101 @@ def _load() -> dict:
         )
     started = time.perf_counter()
     table = load_survival_table(path)
-    trained_through = start_of_day(SNAPSHOT_DATE)
+    trained_through = trained_through or start_of_day(SNAPSHOT_DATE)
     model = fit_scoring_model(table, trained_through)
-    state = prepare(table, model, trained_through)
+    listings_path = folder / LISTINGS_FILE_NAME
+    landmark_model = landmark_train = listings = None
+    if listings_path.is_file():
+        listings = read_listings(listings_path)
+        landmark_model, landmark_train = fit_landmark_scoring_model(
+            table, trained_through, listings
+        )
+    else:
+        warnings.warn(f"{listings_path} not found: no L7 forecast", stacklevel=2)
+    state = prepare(table, model, trained_through, landmark_model, landmark_train, listings)
+    exploits_path = folder / EXPLOITDB_FILE
+    state["first_exploitdb"] = (
+        first_exploitdb_dates(load_exploits(exploits_path), trained_through)
+        if exploits_path.is_file()
+        else {}
+    )
     state["load_seconds"] = round(time.perf_counter() - started, 1)
     return state
 
 
-def prepare(table, model, trained_through) -> dict:
-    """Everything the endpoints need, computed once from the table and the model."""
-    from vesper.components.b_survival.features import drop_missing_cvss
-    from vesper.components.b_survival.score_export import COHORT
-    from vesper.components.b_survival.survival_table import filter_cohort
+def first_exploitdb_dates(exploits, decision_time) -> dict:
+    """Each CVE's first Exploit-DB entry published before the decision time, as
+    YYYY-MM-DD (the frontend JSON's evidence uses the same rule)."""
+    before = exploits[exploits["date_published"] < pd.Timestamp(decision_time)]
+    first = before.groupby("cve_id")["date_published"].min()
+    return {cve_id: stamp.strftime("%Y-%m-%d") for cve_id, stamp in first.items()}
 
-    cohort, _ = drop_missing_cvss(filter_cohort(table, COHORT))
-    # Training rows: the cohort published before trained_through (the model's own train set)
-    train = cohort[cohort["published_at"] < pd.Timestamp(trained_through)]
-    days = np.arange(0, CURVE_DAYS + 1, CURVE_STEP)
+
+def prepare(
+    table, model, trained_through, landmark_model=None, landmark_train=None, listings=None
+) -> dict:
+    """Everything the endpoints need, computed once. trained_through is also the
+    decision time, as in the score export."""
+    from vesper.components.b_survival.score_export import (
+        COHORT,
+        build_extra_columns,
+        build_timing_scores,
+        known_repos,
+        landmark_population,
+        percentile_scores,
+        scoring_train,
+    )
+    from vesper.components.b_survival.survival_table import filter_cohort
+    from vesper.contracts.score import ScoreStatus
+
+    train = scoring_train(table, trained_through)
+    records = build_timing_scores(
+        table, model, decision_time=trained_through, trained_through=trained_through
+    )
+    # The raw 30-day estimates of the available CVEs, sorted: the CSV's percentile
+    available = [r for r in records if r.status is ScoreStatus.AVAILABLE]
+    population = np.sort([r.score for r in available], kind="stable")
+    ranked = percentile_scores(records, trained_through)
+    scores = {r.cve_id: r.score for r in ranked if r.status is ScoreStatus.AVAILABLE}
+    cohort = filter_cohort(table, COHORT)
+    cohort = cohort[cohort["cvss_base_score"].notna()]
+    use_landmark = landmark_model is not None and listings is not None
+    repos = known_repos(listings, trained_through) if listings is not None else None
+    lm_means = landmark_model.features(landmark_train).mean() if use_landmark else None
+    # lm_percentile_30 ranks among every CVE with L7 used: score them all once
+    lm_population = None
+    if use_landmark:
+        extra = build_extra_columns(
+            table,
+            records,
+            trained_through,
+            model,
+            train,
+            landmark_model,
+            landmark_train,
+            None,
+            trained_through,
+            d0_means=model.features(train).mean(),
+            lm_means=lm_means,
+            repos=repos,
+        )
+        lm_population = landmark_population(extra)
     return {
         "model": model,
-        "table": table.set_index("cve_id"),
+        "table": table.set_index("cve_id", drop=False),
         "trained_through": trained_through,
+        "train": train,
         "feature_means": model.features(train).mean(),
-        # Relative risk of every eligible CVE, sorted, for the percentile
-        "population_risk": np.sort(model.risk(cohort)),
-        "population_curve": _kaplan_meier(cohort[~cohort["already_exploited"]], days),
+        "landmark_model": landmark_model if use_landmark else None,
+        "landmark_train": landmark_train if use_landmark else None,
+        "landmark_means": lm_means,
+        "repos": repos,
+        "lm_population": lm_population,
+        "population_scores": population,
+        "scores": scores,  # the CSV score (30-day percentile) of each available CVE
+        "population_curve": _kaplan_meier(
+            cohort[~cohort["already_exploited"]], np.arange(0, CURVE_DAYS + 1, CURVE_STEP)
+        ),
     }
 
 
@@ -94,7 +185,7 @@ def _kaplan_meier(rows, days) -> list:
 
 
 def warm_up() -> threading.Thread:
-    """Fit the model in the background so the first request is fast. Failures are
+    """Fit the models in the background so the first request is fast. Failures are
     ignored here; the next request retries and returns the 503."""
 
     def load_quietly():
@@ -109,27 +200,92 @@ def warm_up() -> threading.Thread:
 
 
 # ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def percentile_of(state: dict, raw_30d) -> float | None:
+    """Where a what-if CVE's raw 30-day estimate would rank among the available CVEs,
+    counted as one more CVE: (rank, ties averaged) / (N + 1). A real CVE uses its
+    CSV score (state["scores"]) instead."""
+    if raw_30d is None:
+        return None
+    population = state["population_scores"]
+    below = np.searchsorted(population, raw_30d, side="left")
+    up_to = np.searchsorted(population, raw_30d, side="right")
+    return float((below + (up_to - below) / 2 + 1) / (len(population) + 1))
+
+
+# ---------------------------------------------------------------------------
+# One CVE as the score export scores it
+# ---------------------------------------------------------------------------
+
+
+def forecast(state: dict, cve_id: str) -> dict | None:
+    """The export's Score record and extra columns for one CVE of the table (None if
+    it was published after the decision time)."""
+    from vesper.components.b_survival.score_export import (
+        build_extra_columns,
+        build_timing_scores,
+    )
+
+    one = state["table"].loc[[cve_id]].reset_index(drop=True)
+    decision = state["trained_through"]
+    records = build_timing_scores(
+        one, state["model"], decision_time=decision, trained_through=decision
+    )
+    if not records:
+        return None
+    extra = build_extra_columns(
+        one,
+        records,
+        decision,
+        state["model"],
+        state["train"],
+        state["landmark_model"],
+        state["landmark_train"],
+        None,
+        decision,
+        d0_means=state["feature_means"],
+        lm_means=state["landmark_means"],
+        repos=state["repos"],
+        lm_population=state["lm_population"],
+    )
+    return {"row": one, "record": records[0], "extra": extra.iloc[0]}
+
+
+# ---------------------------------------------------------------------------
 # One estimate: curve, 30/90/365 numbers, percentile, band, drivers
 # ---------------------------------------------------------------------------
 
 
-def estimate(state: dict, row: pd.DataFrame) -> dict:
-    """Model estimate for one CVE row (a one-row table with the feature columns)."""
+def estimate(state: dict, row: pd.DataFrame, age: int = 0, by_day=None, score=None) -> dict:
+    """Day-0 model estimate for one CVE row (a one-row table with the feature columns).
+
+    by_day: the chance of a KEV listing in the next 30/90/365 days, given none so far
+    at `age` (the CSV's d0_risk_*); computed here when not given (a what-if, age 0).
+    score: the CSV percentile; computed from the raw 30-day estimate when not given.
+    """
     from vesper.components.b_survival.frontend_export import level_of
 
     model = state["model"]
     risk = float(model.risk(row)[0])  # exp(x·beta): relative risk against the average CVE
     days = np.arange(0, CURVE_DAYS + 1, CURVE_STEP)
-    listed = 1 - np.exp(-model.cumulative_baseline(days) * risk)  # 1 - S(t | x)
-    by_day = 1 - np.exp(-model.cumulative_baseline(np.array(REPORT_DAYS)) * risk)
-    population = state["population_risk"]
-    percentile = float(np.searchsorted(population, risk, side="right") / len(population))
+    listed = 1 - np.exp(-model.cumulative_baseline(days) * risk)  # 1 - S(t | x), from day 0
+    if by_day is None:
+        by_day = {}
+        for h in REPORT_DAYS:
+            ok = age + h <= model.train_max_follow_up
+            by_day[str(h)] = float(model.listed_within_next(row, [age], h)[0]) if ok else None
+    if score is None:
+        score = percentile_of(state, by_day[str(REPORT_DAYS[0])])
     return {
         "curve": [[int(d), round(float(p), 6)] for d, p in zip(days, listed, strict=True)],
-        "by_day": {str(d): round(float(p), 6) for d, p in zip(REPORT_DAYS, by_day, strict=True)},
+        "by_day": by_day,
+        "by_day_from_age": age,
         "relative_risk": round(risk, 4),
-        "percentile": round(percentile, 4),
-        "band": level_of(percentile),
+        "percentile": score,
+        "band": level_of(score),
         "drivers": drivers(state, row),
     }
 
@@ -137,7 +293,7 @@ def estimate(state: dict, row: pd.DataFrame) -> dict:
 def drivers(state: dict, row: pd.DataFrame) -> list:
     """Features that move this CVE's risk most against an average train CVE:
     effect = coef x (value - train mean); hazard ratio = exp(coef)."""
-    from vesper.components.b_survival.frontend_export import factor_label
+    from vesper.components.b_survival.reasons import factor_label
 
     model = state["model"]
     values = model.features(row).iloc[0]
@@ -162,16 +318,23 @@ def drivers(state: dict, row: pd.DataFrame) -> list:
 
 
 # ---------------------------------------------------------------------------
-# Looking up a real CVE: eligible, already in KEV, or not eligible (with the reason)
+# Looking up a real CVE: available, already in KEV, abstained or not eligible
 # ---------------------------------------------------------------------------
 
 
 def lookup(state: dict, cve_id: str) -> dict:
-    """Status, reason, dates and features of one CVE, without the estimate."""
-    from vesper.components.b_survival.study_design import KEV_START_DATE
+    """Status, reason, dates and features of one CVE, and its export forecast."""
+    from vesper.contracts.score import ScoreStatus
 
     cve_id = cve_id.strip().upper()
-    out = {"cve_id": cve_id, "status": "not_eligible", "reason": None, "features": None}
+    out = {
+        "cve_id": cve_id,
+        "status": "not_eligible",
+        "reason": None,
+        "features": None,
+        "known_kev": False,
+        "kev_date": None,
+    }
     if not CVE_PATTERN.match(cve_id):
         return out | {"reason": "Not a CVE ID (expected CVE-YYYY-NNNN)."}
     table = state["table"]
@@ -183,20 +346,19 @@ def lookup(state: dict, cve_id: str) -> dict:
     decision_day = pd.Timestamp(state["trained_through"]).normalize()
     out["age_days"] = int((decision_day - published.normalize()).days)
     out["features"] = features_of(record)
-    if published < pd.Timestamp(KEV_START_DATE, tz="UTC"):
-        return out | {
-            "reason": f"Published before the KEV catalogue began ({KEV_START_DATE}): "
-            "outside the modelling cohort."
-        }
-    if pd.isna(record["cvss_base_score"]):
-        return out | {"reason": "No CVSS 3.x score: a model input is missing."}
-    if record["event"] == 1:
+    scored = forecast(state, cve_id)
+    if scored is None:
+        return out | {"reason": "Published after the decision time."}
+    status = scored["record"].status
+    out |= {"status": status.value, "reason": scored["record"].reason, "forecast": scored}
+    if status is ScoreStatus.ALREADY_EXPLOITED:
         kev_day = published.normalize() + pd.Timedelta(days=int(record["duration_days"]))
-        return out | {
-            "status": "already_exploited",
+        out |= {
+            "known_kev": True,
+            "kev_date": kev_day.date().isoformat(),
             "reason": f"Already in CISA KEV since {kev_day.date()}: patch it now.",
         }
-    return out | {"status": "available"}
+    return out
 
 
 def features_of(record) -> dict:
@@ -230,11 +392,8 @@ def model_row(features: dict) -> pd.DataFrame:
     )
 
 
-def answer(state: dict, info: dict) -> dict:
-    """Add the estimate (when the CVE can be scored), the population curve and labels."""
-    scored = info["status"] != "not_eligible"
-    return info | {
-        "estimate": estimate(state, model_row(info["features"])) if scored else None,
+def common(state: dict) -> dict:
+    return {
         "population": {
             "label": "All eligible CVEs (Kaplan-Meier)",
             "curve": state["population_curve"],
@@ -242,6 +401,55 @@ def answer(state: dict, info: dict) -> dict:
         "trained_through": state["trained_through"].date().isoformat(),
         "note": NOTE,
     }
+
+
+def answer(state: dict, info: dict) -> dict:
+    """The full answer for a real CVE: day-0 estimate, L7 landmark, reasons, curves.
+
+    A CVE already in KEV gets known_kev and no forecast.
+    """
+    from vesper.components.b_survival import forecast_view as view
+    from vesper.contracts.score import ScoreStatus
+
+    scored = info.pop("forecast", None)
+    body = info | {
+        "score": None,
+        "estimate": None,
+        "landmark": None,
+        "reasons": [],
+        "curves": None,
+        "level": None,
+        "level_source": None,
+        "level_percentile": None,
+        "rank": None,
+        "rank_of": None,
+        "lm_percentile_30": None,
+        "first_poc_date": None,
+        "first_exploitdb_date": state.get("first_exploitdb", {}).get(info["cve_id"]),
+    }
+    if scored is not None:
+        body["first_poc_date"] = view.text(scored["extra"]["first_poc_date"])
+    if scored is None or info["known_kev"]:
+        return body | common(state)
+    record, extra, row = scored["record"], scored["extra"], scored["row"]
+    body["landmark"] = view.landmark_fields(extra)
+    body["reasons"] = view.reason_list(extra)
+    if record.status is ScoreStatus.AVAILABLE:
+        score = state["scores"].get(info["cve_id"])
+        body["score"] = score
+        body |= view.level_fields(
+            extra, score, record.score, state["population_scores"], state["lm_population"]
+        )
+        body["estimate"] = estimate(state, row, info["age_days"], view.d0_fields(extra), score)
+        used = view.uses_landmark(extra)
+        body["curves"] = view.survival_curves(
+            state["model"],
+            row,
+            info["age_days"],
+            state["landmark_model"] if used else None,
+            view.landmark_row(row, state["repos"]) if used else None,
+        )
+    return body | common(state)
 
 
 # ---------------------------------------------------------------------------
@@ -273,8 +481,11 @@ class PlanRequest(BaseModel):
 @router.get("/model")
 def model_info() -> dict:
     """Training summary and the allowed values for the what-if form."""
+    from vesper.components.b_survival.score_export import landmark_model_version
+
     state = _get_state()
     model = state["model"]
+    landmark = state["landmark_model"]
     return {
         "trained_through": state["trained_through"].date().isoformat(),
         "train_rows": model.train_rows,
@@ -284,59 +495,97 @@ def model_info() -> dict:
             name.removeprefix("cvss_"): levels for name, levels in model.encoder.levels.items()
         },
         "top_cwes": model.encoder.top_cwes,
+        "landmark": None
+        if landmark is None
+        else {
+            "model_version": landmark_model_version(state["trained_through"]),
+            "train_rows": landmark.train_rows,
+            "train_events": landmark.train_events,
+        },
     }
 
 
 @router.get("/cve/{cve_id}")
 def check_cve(cve_id: str) -> dict:
-    """Estimate for one real CVE. Not eligible is 200 with the reason, not an error."""
+    """Estimate for one real CVE: the same numbers as the score export CSV.
+    Not eligible is 200 with the reason, not an error."""
     state = _get_state()
     return answer(state, lookup(state, cve_id))
 
 
 @router.post("/predict")
 def predict(request: PredictRequest) -> dict:
-    """Estimate for a what-if CVE described by its features."""
+    """Estimate for a what-if CVE described by its features, as a new CVE (age 0).
+    There is no L7 forecast: a what-if has no PoC history."""
+    from vesper.components.b_survival.forecast_view import survival_curves
+    from vesper.components.b_survival.reasons import factors, top_reasons
+
     state = _get_state()
     features = request.model_dump()
     for name, levels in state["model"].encoder.levels.items():
         value = features[name.removeprefix("cvss_")]
         if value not in levels:
             raise HTTPException(422, f"{name.removeprefix('cvss_')} must be one of {levels}")
-    info = {"cve_id": None, "status": "available", "reason": None, "features": features}
-    return answer(state, info)
+    row = model_row(features)
+    info = {
+        "cve_id": None,
+        "status": "available",
+        "reason": None,
+        "features": features,
+        "known_kev": False,
+        "kev_date": None,
+    }
+    result = estimate(state, row)
+    reasons = top_reasons(
+        factors(state["model"], row, state["feature_means"]), features["cvss_base_score"]
+    )
+    return (
+        info
+        | {
+            "score": result["percentile"],
+            "estimate": result,
+            "landmark": None,
+            "reasons": reasons,
+            "curves": survival_curves(state["model"], row, 0),
+        }
+        | common(state)
+    )
 
 
 @router.post("/plan")
 def plan(request: PlanRequest) -> dict:
     """Rank CVEs by the model's chance of a KEV listing before the deadline.
 
-    Already-listed CVEs come first, then the highest chance; not eligible ones last.
+    Already-listed CVEs come first, then the highest chance; the others last.
     """
+    from vesper.components.b_survival.frontend_export import level_of
+    from vesper.contracts.score import ScoreStatus
+
     state = _get_state()
+    model = state["model"]
     rows = []
     for cve_id in dict.fromkeys(i.strip().upper() for i in request.cve_ids if i.strip()):
         info = lookup(state, cve_id)
         row = {"cve_id": info["cve_id"], "status": info["status"], "reason": info["reason"]}
         row |= {"p_before_deadline": None, "band": None, "main_driver": None}
-        row["patch_first"] = info["status"] == "already_exploited"
-        if info["status"] == "available":
-            features = model_row(info["features"])
+        row["patch_first"] = info["known_kev"]
+        scored = info.get("forecast")
+        if scored is not None and scored["record"].status is ScoreStatus.AVAILABLE:
             # Chance of a listing in the next deadline_days days, given none so far
-            chance = state["model"].listed_within_next(
-                features, [info["age_days"]], request.deadline_days
+            chance = model.listed_within_next(
+                scored["row"], [info["age_days"]], request.deadline_days
             )
-            result = estimate(state, features)
-            raising = [d for d in result["drivers"] if d["effect"] > 0]
+            band = level_of(state["scores"].get(info["cve_id"]))
+            raising = [d for d in drivers(state, scored["row"]) if d["effect"] > 0]
             row |= {
                 "p_before_deadline": round(float(chance[0]), 6),
-                "band": result["band"],
+                "band": band,
                 "main_driver": raising[0]["label"] if raising else None,
-                "patch_first": result["band"] == "High",
+                "patch_first": band == "High",
             }
         rows.append(row)
 
-    order = {"already_exploited": 0, "available": 1, "not_eligible": 2}
+    order = {"already_exploited": 0, "available": 1, "abstained": 2, "not_eligible": 3}
     rows.sort(key=lambda r: (order[r["status"]], -(r["p_before_deadline"] or 0)))
     for rank, row in enumerate(rows, start=1):
         row["rank"] = rank

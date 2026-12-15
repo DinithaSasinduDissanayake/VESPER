@@ -12,10 +12,25 @@ from lifelines import KaplanMeierFitter
 from vesper.components.b_survival.cox_model import PENALIZER, fit_cox
 from vesper.components.b_survival.evaluate import OUTPUT_SUBFOLDER
 from vesper.components.b_survival.features import NUMERIC_COLUMN, drop_missing_cvss
+from vesper.components.b_survival.poc_history import LISTINGS_FILE_NAME, read_listings
+from vesper.components.b_survival.reasons import (
+    EXPLOIT_AT_PUBLICATION,
+    FEATURE_LABELS,  # noqa: F401 (kept importable from here)
+    cwe_sentence,
+    factor_label,  # noqa: F401 (used by the live API)
+    factors,
+)
 from vesper.components.b_survival.score_export import (
+    CALIBRATION_NOTE,
     COHORT,
     HORIZON_DAYS,
+    LANDMARK_CONDITIONING,
+    build_extra_columns,
     build_timing_scores,
+    fit_landmark_scoring_model,
+    known_repos,
+    landmark_model_version,
+    landmark_population,
     percentile_scores,
     start_of_day,
 )
@@ -53,11 +68,6 @@ RETROSPECTIVE_NOTE = (
     "decision time. Model training, KEV outcomes and exploit dates are cut at the "
     "decision time."
 )
-
-FEATURE_LABELS = {
-    "cvss_score_std": "CVSS base score",
-    "exploit_at_publication": "Public exploit on publication day",
-}
 
 
 # ---------------------------------------------------------------------------
@@ -112,37 +122,10 @@ def number(value, digits=6):
     return None if value is None or pd.isna(value) else round(float(value), digits)
 
 
-def factor_label(feature):
-    if feature in FEATURE_LABELS:
-        return FEATURE_LABELS[feature]
-    if feature.startswith("cwe="):
-        return feature.removeprefix("cwe=")
-    name, _, level = feature.partition("=")
-    return f"{name.removeprefix('cvss_').replace('_', ' ').capitalize()}: {level.lower()}"
-
-
 def top_factors(scored, row):
     """The features that move this CVE's relative risk most, against an average
     train CVE: coef x (value - train mean), with the hazard ratio exp(coef)."""
-    features = scored.model.features(row).iloc[0]
-    params = scored.model.fitter.params_
-    factors = []
-    for feature, coef in params.items():
-        value = float(features[feature])
-        effect = float(coef) * (value - float(scored.feature_means[feature]))
-        if feature != "cvss_score_std" and value == 0:
-            continue  # a dummy that is off says nothing about this CVE
-        factors.append(
-            {
-                "feature": feature,
-                "label": factor_label(feature),
-                "value": round(value, 4),
-                "hazard_ratio": round(float(np.exp(coef)), 4),
-                "log_effect": round(effect, 4),
-            }
-        )
-    factors.sort(key=lambda factor: -abs(factor["log_effect"]))
-    return factors[:TOP_FACTORS]
+    return factors(scored.model, row, scored.feature_means)[:TOP_FACTORS]
 
 
 def survival_curve(scored, row, age):
@@ -205,6 +188,171 @@ def cve_detail(scored, table_row, exploits):
         "kev": kev,
         "factors": top_factors(scored, row) if has_cvss else [],
     }
+
+
+def landmark_context(table, scored, listings=None):
+    """The L7 model and everything scored once on the full table at the decision time.
+
+    shown: each available CVE's level score, the percentile its level comes from:
+    lm_percentile_30 when L7 is used, else the day-0 percentile (the CSV score).
+    Without listings there is no L7 and shown is the day-0 percentile.
+    """
+    decision = scored.decision_time
+    available = scored.frame[scored.frame["status"] == ScoreStatus.AVAILABLE.value]
+    context = {
+        "landmark_model": None,
+        "landmark_train": None,
+        "repos": None,
+        "lm_means": None,
+        "lm_population": None,
+        "level_counts": None,
+        "shown": available["percentile"].astype(float),
+    }
+    if listings is None:
+        return context
+    landmark_model, landmark_train = fit_landmark_scoring_model(table, decision, listings)
+    repos = known_repos(listings, decision)
+    lm_means = landmark_model.features(landmark_train).mean()
+    # lm_percentile_30 ranks among every CVE with L7 used: score them all once
+    everything = build_timing_scores(
+        table, scored.model, decision_time=decision, trained_through=decision
+    )
+    full = build_extra_columns(
+        table,
+        everything,
+        decision,
+        scored.model,
+        scored.train,
+        landmark_model,
+        landmark_train,
+        None,
+        decision,
+        d0_means=scored.feature_means,
+        lm_means=lm_means,
+        repos=repos,
+    )
+    ids = [r.cve_id for r in everything]
+    percentile = scored.frame["percentile"].reindex(ids)
+    shown = pd.Series(
+        np.where(full["level_source"] == "L7", full["lm_percentile_30"], percentile.to_numpy()),
+        index=ids,
+        dtype=float,
+    )
+    levels = shown.map(level_of)
+    return context | {
+        "landmark_model": landmark_model,
+        "landmark_train": landmark_train,
+        "repos": repos,
+        "lm_means": lm_means,
+        "lm_population": landmark_population(full),
+        "level_counts": {name: int((levels == name).sum()) for name in ("High", "Medium", "Low")},
+        "shown": shown.reindex(available.index),
+    }
+
+
+def top_by_level(scored, shown, n=TOP_N):
+    """The n available CVEs with the highest level score (shown), so the list order
+    matches the levels and ranks shown; ties by the raw day-0 estimate, then CVE ID."""
+    available = scored.frame[scored.frame["status"] == ScoreStatus.AVAILABLE.value]
+    order = (
+        pd.DataFrame(
+            {"shown": shown.reindex(available.index), "raw": available["raw"].astype(float)}
+        )
+        .rename_axis("cve_id")
+        .reset_index()
+    )
+    order = order.sort_values(
+        ["shown", "raw", "cve_id"], ascending=[False, False, True], kind="stable"
+    )
+    return order["cve_id"].head(n).tolist()
+
+
+def forecast_blocks(table, scored, cve_ids, listings=None, context=None):
+    """{cve_id: forecast} for the CVEs shown, with the numbers of the score export CSV
+    (build_extra_columns at the same decision time): known_kev, the day-0 and L7
+    30/90/365-day risks, the landmark fields, reason_1..3 and the S(t) curves.
+
+    Returns (blocks, landmark model version or None, counts of the levels shown or
+    None): with the L7 model, the level of a CVE with L7 used is from lm_percentile_30.
+    context: landmark_context(table, scored, listings), if already computed.
+    """
+    from vesper.components.b_survival import forecast_view as view
+
+    decision = scored.decision_time
+    context = context or landmark_context(table, scored, listings)
+    landmark_model = context["landmark_model"]
+    landmark_train = context["landmark_train"]
+    repos = context["repos"]
+    lm_means = context["lm_means"]
+    lm_population = context["lm_population"]
+    level_counts = context["level_counts"]
+    subset = table[table["cve_id"].isin(set(cve_ids))].reset_index(drop=True)
+    records = build_timing_scores(
+        subset, scored.model, decision_time=decision, trained_through=decision
+    )
+    if not records:
+        return {}, None, level_counts
+    available = scored.frame[scored.frame["status"] == ScoreStatus.AVAILABLE.value]
+    d0_population = np.sort(available["raw"].to_numpy(dtype=float), kind="stable")
+    extra = build_extra_columns(
+        subset,
+        records,
+        decision,
+        scored.model,
+        scored.train,
+        landmark_model,
+        landmark_train,
+        None,
+        decision,
+        d0_means=scored.feature_means,
+        lm_means=lm_means,
+        repos=repos,
+        lm_population=lm_population,
+    )
+    rows = subset[subset["published_at"] < pd.Timestamp(decision)].reset_index(drop=True)
+    decision_day = pd.Timestamp(decision).normalize()
+    blocks = {}
+    for i, record in enumerate(records):
+        fields = extra.iloc[i]
+        block = {
+            "known_kev": bool(fields["known_kev"]),
+            "d0_risk": None,
+            "landmark": None,
+            "reasons": [],
+            "curves": None,
+            "level": None,
+            "level_source": None,
+            "level_percentile": None,
+            "rank": None,
+            "rank_of": None,
+            "lm_percentile_30": None,
+            "first_poc_date": view.text(fields["first_poc_date"]),
+        }
+        if not block["known_kev"]:
+            block["landmark"] = view.landmark_fields(fields)
+            block["reasons"] = view.reason_list(fields)
+        if record.status is ScoreStatus.AVAILABLE:
+            row = rows.iloc[[i]]
+            age = int((decision_day - row["published_at"].iloc[0].normalize()).days)
+            used = view.uses_landmark(fields)
+            block["d0_risk"] = view.d0_fields(fields)
+            block |= view.level_fields(
+                fields,
+                scored.frame.loc[record.cve_id, "percentile"],
+                record.score,
+                d0_population,
+                lm_population,
+            )
+            block["curves"] = view.survival_curves(
+                scored.model,
+                row,
+                age,
+                landmark_model if used else None,
+                view.landmark_row(row, repos) if used else None,
+            )
+        blocks[record.cve_id] = block
+    version = landmark_model_version(decision) if landmark_model is not None else None
+    return blocks, version, level_counts
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +566,102 @@ def known(value):
     return bool(value) and str(value).strip().lower() not in {"n/a", "na", "-", "unknown"}
 
 
+# CPE names are lower case with underscores; these vendors are written differently
+CPE_NAMES = {
+    "openbsd": "OpenBSD",
+    "redhat": "Red Hat",
+    "freebsd": "FreeBSD",
+    "netbsd": "NetBSD",
+    "ibm": "IBM",
+    "hp": "HP",
+    "hpe": "HPE",
+    "sap": "SAP",
+    "f5": "F5",
+    "vmware": "VMware",
+    "netapp": "NetApp",
+    "sonicwall": "SonicWall",
+    "fortinet": "Fortinet",
+    "paloaltonetworks": "Palo Alto Networks",
+}
+
+
+def english_description(cve):
+    return next((d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"), "")
+
+
+def cpe_parts(criteria):
+    """(vendor, product) of a CPE 2.3 name; escaped characters such as \\/ are kept."""
+    parts = [re.sub(r"\\(.)", r"\1", p) for p in re.split(r"(?<!\\):", criteria)]
+    return (parts[3], parts[4]) if len(parts) > 4 else (None, None)
+
+
+def mentions(description, name):
+    """True if the description names `name` as whole words (any case)."""
+    pattern = r"(?<![\w])" + re.escape(str(name).strip()) + r"(?![\w])"
+    return bool(re.search(pattern, description, flags=re.IGNORECASE))
+
+
+def cpe_name(token, description):
+    """A CPE vendor or product as people write it: the description's spelling if it
+    names it, else a known vendor name, else the words with capitals."""
+    words = token.replace("_", " ")
+    found = re.search(
+        r"(?<![\w])" + re.escape(words) + r"(?![\w])", description, flags=re.IGNORECASE
+    )
+    if found:
+        return found.group(0)
+    return CPE_NAMES.get(token, words.title() if words.islower() else words)
+
+
+def affected_vendor_product(cve):
+    """(vendor, product) of one raw NVD record; None for a missing or placeholder value.
+
+    1. The first CNA "affected" entry whose product name appears in the description.
+    2. Else the first vulnerable CPE whose product appears in the description (NVD
+       lists downstream products too, so the description decides).
+    3. Else the first CNA entry that names a vendor or product (the CNA's own names
+       read better than CPE names), else the first vulnerable CPE.
+    """
+    description = english_description(cve)
+    affected = [
+        item
+        for block in cve.get("affected", [])
+        for item in block.get("affectedData", [])
+        if known(item.get("vendor")) or known(item.get("product"))
+    ]
+
+    def pair(item):
+        """The CNA's names; an all-lower-case one takes the description's spelling."""
+        names = []
+        for value in (item.get("vendor"), item.get("product")):
+            value = str(value).strip() if known(value) else None
+            if value and value.islower():
+                value = cpe_name(value, description) if mentions(description, value) else value
+            names.append(value)
+        return tuple(names)
+
+    for item in affected:
+        if known(item.get("product")) and mentions(description, item["product"]):
+            return pair(item)
+
+    cpes = [
+        cpe_parts(match["criteria"])
+        for configuration in cve.get("configurations", [])
+        for node in configuration.get("nodes", [])
+        for match in node.get("cpeMatch", [])
+        if match.get("vulnerable") and match.get("criteria")
+    ]
+    cpes = [(v, p) for v, p in cpes if known(v) and known(p)]
+    named = [(v, p) for v, p in cpes if mentions(description, p.replace("_", " "))]
+    if named:
+        return cpe_name(named[0][0], description), cpe_name(named[0][1], description)
+    if affected:
+        return pair(affected[0])
+    if cpes:
+        return cpe_name(cpes[0][0], description), cpe_name(cpes[0][1], description)
+    return None, None
+
+
 def load_nvd_info(nvd_dir, table, cve_ids):
     """Vendor, product and a short description per CVE, from the raw NVD files.
 
@@ -438,18 +682,12 @@ def load_nvd_info(nvd_dir, table, cve_ids):
             cve = record["cve"]
             if cve["id"] not in wanted:
                 continue
-            english = [d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"]
-            affected = [
-                item
-                for block in cve.get("affected", [])
-                for item in block.get("affectedData", [])
-                if known(item.get("vendor")) or known(item.get("product"))
-            ]
-            first = affected[0] if affected else {}
+            english = english_description(cve)
+            vendor, product = affected_vendor_product(cve)
             info[cve["id"]] = {
-                "vendor": first.get("vendor") if known(first.get("vendor")) else None,
-                "product": first.get("product") if known(first.get("product")) else None,
-                "description": short_text(english[0]) if english else None,
+                "vendor": vendor,
+                "product": product,
+                "description": short_text(english) if english else None,
             }
     return info
 
@@ -485,7 +723,7 @@ def plain_reasons(detail, ratio):
         reasons.append(reason)
     exploits = [item for item in detail["evidence"] if item["kind"] == "exploit"]
     if any(f["feature"] == "exploit_at_publication" for f in detail["factors"]):
-        reasons.append("Public exploit code was available on the day it was published.")
+        reasons.append(EXPLOIT_AT_PUBLICATION)
     elif exploits:
         reasons.append(f"Public exploit code appeared on {exploits[0]['date']}.")
     cvss = detail["cvss"]
@@ -497,9 +735,7 @@ def plain_reasons(detail, ratio):
         f for f in detail["factors"] if f["feature"].startswith("cwe=") and f["hazard_ratio"] > 1.1
     ]
     if raising:
-        reasons.append(
-            f"Its weakness type ({raising[0]['label']}) is attacked more often than average."
-        )
+        reasons.append(cwe_sentence(raising[0]["label"]))
     return reasons[:4]
 
 
@@ -557,18 +793,29 @@ def load_exploits(path):
     return exploits
 
 
-def build_export(table, exploits, models_dir, sample_ids, nvd_dir=None, kev_records=()):
-    """The whole JSON document as a dictionary."""
+def build_export(
+    table, exploits, models_dir, sample_ids, nvd_dir=None, kev_records=(), listings=None
+):
+    """The whole JSON document as a dictionary.
+
+    listings: the as-known GitHub PoC listings; without them the CVEs of the current
+    decision get the day-0 forecast only.
+    """
     current = Scored(table, CURRENT_DECISION)
     backtest = Scored(table, BACKTEST_DECISION)
     by_id = table.set_index("cve_id", drop=False)
 
-    available = current.frame[current.frame["status"] == ScoreStatus.AVAILABLE.value]
-    top_ids = available.sort_values("raw", ascending=False).head(TOP_N).index.tolist()
+    context = landmark_context(table, current, listings)
+    top_ids = top_by_level(current, context["shown"])
     current_ids = [i for i in dict.fromkeys(sample_ids + top_ids) if i in by_id.index]
     listed_ids = listed_in_window(table, BACKTEST_DECISION)
     results = {**evaluate_results(models_dir, current), "kaplan_meier": kaplan_meier_points(table)}
     current_details = {i: cve_detail(current, by_id.loc[i], exploits) for i in current_ids}
+    forecasts, landmark_version, shown_counts = forecast_blocks(
+        table, current, current_ids, listings, context
+    )
+    for cve_id, detail in current_details.items():
+        detail["forecast"] = forecasts.get(cve_id)
     backtest_details = {
         i: cve_detail(backtest, by_id.loc[i], exploits)
         for i in listed_ids
@@ -599,13 +846,22 @@ def build_export(table, exploits, models_dir, sample_ids, nvd_dir=None, kev_reco
             "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "code_version": code_version(),
             "note": RETROSPECTIVE_NOTE,
+            "landmark_model_version": landmark_version,
+            "forecast_note": (
+                "cves.current.*.forecast holds the score export CSV's numbers "
+                "(b_exploit_timing_scores.csv): d0_risk = d0_risk_<h>d, landmark = the "
+                "lm_* columns, reasons = reason_1..3. " + LANDMARK_CONDITIONING
+            ),
+            "calibration_note": CALIBRATION_NOTE,
             "sample_queue_missing": [i for i in sample_ids if i not in by_id.index],
         },
         "results": results,
         "levels": {
             "rule": "High = top 5% of scored vulnerabilities, Medium = next 15%, Low = the rest",
             "cutoffs": dict(LEVEL_CUTOFFS),
-            "counts": {name: int((levels == name).sum()) for name in ("High", "Medium", "Low")},
+            "counts": shown_counts
+            or {name: int((levels == name).sum()) for name in ("High", "Medium", "Low")},
+            "source": "L7 when used, else day-0" if shown_counts else "day-0",
         },
         "top": top_ids,
         "cves": {"current": current_details, "backtest": backtest_details},
@@ -624,6 +880,9 @@ def main(settings=None):
     models_dir = settings.outputs / PROCESSED_SUBFOLDER / OUTPUT_SUBFOLDER
     root = settings.project_root
     sample_ids = sample_queue_ids(root.joinpath(*SAMPLE_QUEUE_PARTS))
+    listings_path = processed / LISTINGS_FILE_NAME
+    if not listings_path.is_file():
+        print(f"{listings_path} not found: no L7 forecast in the JSON")
 
     document = build_export(
         table,
@@ -632,6 +891,7 @@ def main(settings=None):
         sample_ids,
         nvd_dir=settings.raw_source("nvd"),
         kev_records=load_kev_records(settings.raw_source("kev")),
+        listings=read_listings(listings_path) if listings_path.is_file() else None,
     )
     output = root.joinpath(*OUTPUT_PARTS)
     output.parent.mkdir(parents=True, exist_ok=True)

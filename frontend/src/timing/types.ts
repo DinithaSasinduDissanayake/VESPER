@@ -47,6 +47,39 @@ export type TimingDetail = {
   product: string | null
   description: string | null
   nvd_url: string
+  // The score export CSV's forecast; current CVEs only (null for back-test CVEs)
+  forecast?: Forecast | null
+}
+
+export type Horizon = '30' | '90' | '365'
+export type Risks = Record<Horizon, number | null> // null: past the data range
+
+export type Forecast = {
+  known_kev: boolean
+  d0_risk: Risks | null
+  landmark: {
+    landmark_used: 'L7' | 'none'
+    lm_status: ScoreStatus
+    lm_reason: string | null
+    lm_risk: Risks
+    lm_model_version: string | null
+    poc_repos_by_L7: number | null
+    days_since_first_poc_at_L7: number | null
+  } | null
+  reasons: string[]
+  curves: {
+    age_days: number
+    day0: [day: number, survival: number][]
+    L7: [day: number, survival: number][] | null
+  } | null
+  // The level shown: from L7 (lm_percentile_30) when it is used, else day-0 (the CSV score)
+  level: Level | null
+  level_source: 'day0' | 'L7' | null
+  level_percentile: number | null
+  rank: number | null
+  rank_of: number | null
+  lm_percentile_30: number | null
+  first_poc_date: string | null
 }
 
 export type Level = 'High' | 'Medium' | 'Low'
@@ -113,6 +146,9 @@ export type TimingData = {
     generated_at: string
     code_version: string
     note: string
+    landmark_model_version?: string | null
+    forecast_note?: string
+    calibration_note?: string
     sample_queue_missing: string[]
   }
   results: {

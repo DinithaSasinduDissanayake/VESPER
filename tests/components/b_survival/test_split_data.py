@@ -457,7 +457,7 @@ def test_main_saves_nothing_when_a_check_fails(tmp_path, monkeypatch):
     processed = write_survival_table(settings, MAIN_ROWS)
     real_split = split_data.split_at_cutoff
 
-    def leaky_split(table, cutoff):
+    def leaky_split(table, cutoff, **kwargs):
         train, test, info = real_split(table, cutoff)
         train.loc[0, "duration_days"] = 5000  # reaches far past the cut-off
         return train, test, info
@@ -489,7 +489,7 @@ def test_main_saves_nothing_when_a_post_kev_check_fails(tmp_path, monkeypatch):
     processed = write_survival_table(settings, MAIN_ROWS)
     real_split = split_data.split_at_cutoff
 
-    def leaky_post_kev_split(table, cutoff):
+    def leaky_post_kev_split(table, cutoff, **kwargs):
         train, test, info = real_split(table, cutoff)
         if len(table) < 5:  # only the post_kev cohort is this small here
             train.loc[0, "duration_days"] = 5000

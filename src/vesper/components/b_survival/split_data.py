@@ -3,6 +3,7 @@
 import pandas as pd
 
 from vesper.components.b_survival.link_sources import as_day
+from vesper.components.b_survival.poc_features import load_poc_repos, poc_columns_at
 from vesper.components.b_survival.study_design import (
     COHORTS,
     CUTOFF_DATES,
@@ -48,7 +49,7 @@ def stop_day(table):
     return table["published_at"].dt.normalize() + pd.to_timedelta(table["duration_days"], unit="D")
 
 
-def recensor_train(train, cutoff):
+def recensor_train(train, cutoff, poc_repos=None):
     """Make a train set know only what was known at the cut-off.
 
     Returns the new train table and two counts: events turned into censored
@@ -70,11 +71,15 @@ def recensor_train(train, cutoff):
     unknown_exploit = result["exploit_first_date"] >= cutoff_day
     result.loc[unknown_exploit, "exploit_first_date"] = pd.NaT
 
+    # GitHub PoC: only repos created before the cut-off day (the day before it
+    # is the last day a train CVE may know about)
+    result = poc_columns_at(result, cutoff_day - pd.Timedelta(days=1), poc_repos)
+
     events_recensored = int(((train["event"] == 1) & ~known_event).sum())
     return result, events_recensored, int(unknown_exploit.sum())
 
 
-def split_at_cutoff(table, cutoff, window_days=MATURITY_DAYS):
+def split_at_cutoff(table, cutoff, window_days=MATURITY_DAYS, poc_repos=None):
     """Split the survival table at one cut-off date.
 
     Returns the train table, the test table and a dictionary of counts.
@@ -96,8 +101,11 @@ def split_at_cutoff(table, cutoff, window_days=MATURITY_DAYS):
     test = test[~test["already_exploited"]].copy()
 
     train, info["train_events_recensored"], info["train_exploit_dates_removed"] = recensor_train(
-        train, cutoff
+        train, cutoff, poc_repos
     )
+    # Test CVEs are scored on day 0: each one may know only the PoCs that
+    # existed on its own publication day
+    test = poc_columns_at(test, test["published_at"], poc_repos)
     return train.reset_index(drop=True), test.reset_index(drop=True), info
 
 
@@ -205,6 +213,10 @@ def load_survival_table(path):
     table["exploit_first_date"] = pd.to_datetime(
         table["exploit_first_date"], format="%Y-%m-%d", utc=True
     )
+    if "github_poc_date" in table:
+        table["github_poc_date"] = pd.to_datetime(
+            table["github_poc_date"], format="%Y-%m-%d", utc=True
+        )
     return table
 
 
@@ -212,6 +224,8 @@ def save_split(table, path):
     """Write one train or test table, with dates written like survival_table.csv."""
     out = table.copy()
     out["exploit_first_date"] = out["exploit_first_date"].dt.strftime("%Y-%m-%d")
+    if "github_poc_date" in out:
+        out["github_poc_date"] = out["github_poc_date"].dt.strftime("%Y-%m-%d")
     out.to_csv(path, index=False, date_format=CSV_DATE_FORMAT)
 
 
@@ -283,6 +297,8 @@ def main(settings=None, cutoffs=CUTOFF_DATES, cohorts=COHORTS, min_train_events=
 
     table = load_survival_table(processed_dir / OUTPUT_FILE_NAME)
     print("Read:", processed_dir / OUTPUT_FILE_NAME, f"({len(table)} rows)")
+    poc_repos = load_poc_repos(processed_dir)
+    print("GitHub PoC repo table:", "found" if poc_repos is not None else "not found")
     print("Test window:", MATURITY_DAYS, "days; snapshot date:", SNAPSHOT_DATE.isoformat())
 
     # Work out and check every cohort and cut-off first. Nothing is saved before all pass.
@@ -292,7 +308,7 @@ def main(settings=None, cutoffs=CUTOFF_DATES, cohorts=COHORTS, min_train_events=
         print()
         print(f"Cohort {cohort}: {len(cohort_table)} rows")
         for cutoff in cutoffs:
-            train, test, info = split_at_cutoff(cohort_table, cutoff)
+            train, test, info = split_at_cutoff(cohort_table, cutoff, poc_repos=poc_repos)
             checks = run_checks(train, test, cutoff, cohort)
             print_cutoff(cohort, cutoff, train, test, info, checks)
             failed += [

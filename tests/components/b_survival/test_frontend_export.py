@@ -17,6 +17,7 @@ from vesper.components.b_survival.frontend_export import (
     main,
     plain_reasons,
     recent_kev,
+    top_by_level,
 )
 from vesper.components.b_survival.survival_table import OUTPUT_COLUMNS
 from vesper.config import load_settings
@@ -319,3 +320,93 @@ def test_known_rejects_placeholder_vendor_names():
     assert not known("n/a")
     assert not known("")
     assert not known(None)
+
+
+# --- Forecast block: the score export's numbers, landmark and curves --------------
+
+
+def poc_listings(table, seed=3):
+    """A GitHub PoC listed 0-5 days after publication for half the CVEs with CVSS >= 8.8."""
+    rng = np.random.default_rng(seed)
+    rows = [
+        (row.cve_id, row.published_at + pd.Timedelta(days=int(rng.integers(0, 6))))
+        for row in table.itertuples()
+        if row.cvss_base_score >= 8.8 and rng.random() < 0.5
+    ]
+    listings = pd.DataFrame(rows, columns=["cve_id", "first_listed"])
+    listings["created_at"] = listings["first_listed"]
+    listings["fork"] = False
+    return listings
+
+
+def test_every_current_cve_has_a_forecast_with_the_export_numbers(document, table):
+    current = document["cves"]["current"]
+    kev_id = table.loc[0, "cve_id"]  # listed in KEV on 2026-09-05, before the decision
+    assert current[kev_id]["forecast"]["known_kev"] is True
+    assert current[kev_id]["forecast"]["curves"] is None
+    for detail in current.values():
+        forecast = detail["forecast"]
+        if detail["status"] != "available":
+            continue
+        assert forecast["d0_risk"]["30"] == pytest.approx(detail["raw_30d"], rel=1e-6)
+        assert forecast["curves"]["day0"][0] == [0, 1.0]
+        assert forecast["curves"]["L7"] is None  # no listings given
+        assert forecast["landmark"]["landmark_used"] == "none"
+        assert 1 <= len(forecast["reasons"]) <= 3
+        assert forecast["level_source"] == "day0"
+        assert forecast["level"] == detail["level"] == level_of(detail["percentile"])
+        assert forecast["rank"] == detail["rank"]
+        assert forecast["first_poc_date"] is None  # no listings given
+    assert "conditional on the CVE's current age" in document["meta"]["forecast_note"]
+    assert "not probabilities" in document["meta"]["calibration_note"]
+
+
+def test_with_the_listings_the_current_cves_get_the_l7_forecast(table, exploits, tmp_path):
+    write_model_outputs(tmp_path)
+    document = build_export(
+        table, exploits, tmp_path, [table.loc[0, "cve_id"]], listings=poc_listings(table)
+    )
+    assert document["meta"]["landmark_model_version"].startswith("b_survival-landmark7-asknown-")
+    used = [
+        d["forecast"]
+        for d in document["cves"]["current"].values()
+        if d["forecast"]["landmark"] and d["forecast"]["landmark"]["landmark_used"] == "L7"
+    ]
+    assert used
+    for forecast in used:
+        assert forecast["curves"]["L7"][0] == [7, 1.0]
+        assert 0 < forecast["landmark"]["lm_risk"]["30"] < 1
+        assert forecast["level_source"] == "L7"
+        assert forecast["level_percentile"] == forecast["lm_percentile_30"]
+        assert 0 < forecast["lm_percentile_30"] <= 1
+        assert forecast["level"] == level_of(forecast["lm_percentile_30"])
+        assert 1 <= forecast["rank"] <= forecast["rank_of"]
+    # The top list is in the order of the score that sets the level
+    shown = [
+        document["cves"]["current"][cve_id]["forecast"]["level_percentile"]
+        for cve_id in document["top"]
+    ]
+    assert shown == sorted(shown, reverse=True)
+    assert any(
+        document["cves"]["current"][cve_id]["forecast"]["level_source"] == "L7"
+        for cve_id in document["top"]
+    )
+
+
+def test_without_listings_the_top_list_is_in_day0_percentile_order(document):
+    shown = [document["cves"]["current"][i]["percentile"] for i in document["top"]]
+    assert shown == sorted(shown, reverse=True)
+
+
+def test_top_by_level_breaks_ties_by_the_raw_estimate_then_the_id():
+    class FakeScored:
+        frame = pd.DataFrame(
+            {
+                "status": ["available"] * 4 + ["not_eligible"],
+                "raw": [0.1, 0.3, 0.2, 0.2, 0.9],
+            },
+            index=pd.Index(["CVE-1", "CVE-2", "CVE-3", "CVE-0", "CVE-9"], name="cve_id"),
+        )
+
+    shown = pd.Series([0.9, 0.5, 0.5, 0.5, 1.0], index=FakeScored.frame.index)
+    assert top_by_level(FakeScored, shown, 4) == ["CVE-1", "CVE-2", "CVE-0", "CVE-3"]

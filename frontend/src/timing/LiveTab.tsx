@@ -18,8 +18,9 @@ import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
-import { LineChart } from './charts'
-import { LevelBadge } from './TimingDetail'
+import { LineChart, SurvivalChart } from './charts'
+import { timelineOfCheck, type ShownLevel } from './format'
+import { KnownKev, LevelBadge, LevelLine, Timeline } from './TimingDetail'
 
 // Eligible demo CVEs with clearly different results, plus one of each "no estimate" case.
 const DEMO_CVES = [
@@ -93,34 +94,55 @@ function EstimateView({ result, whatIf }: { result: CveCheck; whatIf: boolean })
   const estimate = result.estimate
   if (!estimate) return null
   const population = result.population.curve
+  const level: ShownLevel = {
+    level: result.level ?? estimate.band,
+    rank: result.rank ?? null,
+    rankOf: result.rank_of ?? null,
+    source: result.level_source ?? (estimate.band ? 'day0' : null),
+  }
+  // The numbers that go with the level: the L7 risks when L7 is used, else day-0
+  const risks = level.source === 'L7' && result.landmark ? result.landmark.lm_risk : estimate.by_day
   const top = Math.max(...estimate.curve.map(([, p]) => p), ...population.map(([, p]) => p))
   return (
     <div className="flex flex-col gap-4">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {DAYS.map((d) => (
-          <div key={d} className="rounded-md border p-3">
-            <p className="text-sm text-muted-foreground">Listed in KEV by day {d}</p>
-            <p className="text-2xl font-semibold">{percent(estimate.by_day[d])}</p>
-          </div>
-        ))}
+        {DAYS.map((d) => {
+          const value = risks[d]
+          return (
+            <div key={d} className="rounded-md border p-3">
+              <p className="text-sm text-muted-foreground">
+                Listed in KEV in the next {d} days{level.source === 'L7' ? ' (day-7 forecast)' : ''}
+              </p>
+              <p className="text-2xl font-semibold">{value === null ? '—' : percent(value)}</p>
+              {value === null && <p className="text-xs text-muted-foreground">beyond the data range</p>}
+            </div>
+          )
+        })}
         <div className="rounded-md border p-3">
-          <p className="text-sm text-muted-foreground">Riskier than</p>
-          <p className="flex items-center gap-2 text-2xl font-semibold">
-            {percent(estimate.percentile)} <LevelBadge level={estimate.band} />
+          <p className="text-sm text-muted-foreground">Level</p>
+          <div className="mt-1">
+            <LevelLine shown={level} />
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {level.source === 'L7' ? 'From the updated day-7 forecast. ' : ''}A rank, not a probability. Drivers:
+            day-0 model (×{estimate.relative_risk.toFixed(2)} risk).
           </p>
-          <p className="text-xs text-muted-foreground">of eligible CVEs (×{estimate.relative_risk.toFixed(2)} risk)</p>
         </div>
       </div>
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <LineChart
-          points={estimate.curve}
-          compare={{ points: population, label: result.population.label, mainLabel: whatIf ? 'This what-if CVE' : 'This CVE' }}
-          title="Model estimate of the chance of a KEV listing by days since publication"
-          xLabel="Days since publication"
-          yLabel="Chance listed in KEV"
-          yDomain={[0, top * 1.1]}
-          formatY={(value) => percent(value)}
-        />
+        {result.curves ? (
+          <SurvivalChart curves={result.curves} />
+        ) : (
+          <LineChart
+            points={estimate.curve}
+            compare={{ points: population, label: result.population.label, mainLabel: whatIf ? 'This what-if CVE' : 'This CVE' }}
+            title="Model estimate of the chance of a KEV listing by days since publication"
+            xLabel="Days since publication"
+            yLabel="Chance listed in KEV"
+            yDomain={[0, top * 1.1]}
+            formatY={(value) => percent(value)}
+          />
+        )}
         <Table>
           <TableHeader>
             <TableRow>
@@ -202,7 +224,15 @@ function CheckCard({ info }: { info: ModelInfo | null }) {
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
-        {result && result.status !== 'available' && (
+        {result?.known_kev && (
+          <Alert>
+            <AlertTitle>
+              <KnownKev date={result.kev_date} />
+            </AlertTitle>
+            <AlertDescription>Known to be attacked: there is nothing to forecast. Patch it now.</AlertDescription>
+          </Alert>
+        )}
+        {result && result.status !== 'available' && !result.known_kev && (
           <Alert>
             <AlertTitle>{result.status === 'already_exploited' ? 'Already exploited' : 'No estimate for this CVE'}</AlertTitle>
             <AlertDescription>{result.reason}</AlertDescription>
@@ -210,9 +240,10 @@ function CheckCard({ info }: { info: ModelInfo | null }) {
         )}
         {result?.published && (
           <p className="text-sm text-muted-foreground">
-            {result.cve_id} · published {result.published} ({result.age_days} days before {result.trained_through})
+            {result.cve_id} · published {result.published} ({result.age_days} {result.age_days === 1 ? 'day' : 'days'} before {result.trained_through})
           </p>
         )}
+        {result?.published && !whatIf && <Timeline dates={timelineOfCheck(result)} />}
         {features && features.cvss_base_score !== null && result?.estimate && (
           <WhatIfForm features={features} info={info} onChange={(next) => void change(next)} />
         )}
@@ -225,6 +256,19 @@ function CheckCard({ info }: { info: ModelInfo | null }) {
           </p>
         )}
         {shown && <EstimateView result={shown} whatIf={Boolean(whatIf)} />}
+        {shown?.estimate && shown.reasons.length > 0 && (
+          <div className="flex flex-col gap-1">
+            <p className="text-sm font-medium">Why</p>
+            <ul className="flex list-disc flex-col gap-1 pl-5">
+              {shown.reasons.map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+            {shown.landmark?.lm_reason && (
+              <p className="text-xs text-muted-foreground">Updated forecast: {shown.landmark.lm_reason}</p>
+            )}
+          </div>
+        )}
         {shown && <p className="text-sm text-muted-foreground">{shown.note}</p>}
       </CardContent>
     </Card>
