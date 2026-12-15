@@ -47,6 +47,23 @@ def data(tmp_path_factory):
     write_table(table, settings)
     listings = make_listings(table)
     listings.to_csv(settings.data_processed / "b_survival" / "github_poc_listings.csv", index=False)
+    decision = pd.Timestamp(DECISION)
+    pd.DataFrame(
+        {
+            "exploit_id": [1, 2, 3, 4],
+            "cve_id": ["CVE-2023-1000", "CVE-2023-1000", "CVE-2023-1001", "CVE-2023-0001"],
+            "date_published": [
+                day.strftime("%Y-%m-%dT00:00:00Z")
+                for day in (
+                    decision - pd.Timedelta(days=40),
+                    decision - pd.Timedelta(days=200),
+                    decision + pd.Timedelta(days=5),  # after the decision: not known yet
+                    decision - pd.Timedelta(days=100),
+                )
+            ],
+            "after_snapshot": False,
+        }
+    ).to_csv(settings.data_processed / "b_survival" / "exploitdb_clean.csv", index=False)
     csv = pd.read_csv(score_export.main(settings, decision_time=DECISION)).set_index("cve_id")
     return {"csv": csv, "state": b_survival._load(settings, DECISION), "settings": settings}
 
@@ -375,3 +392,13 @@ def test_a_known_kev_cve_has_no_level(client):
     body = get(client, "CVE-2023-0001")
     assert body["level"] is None
     assert body["level_source"] is None
+
+
+def test_first_exploitdb_date_is_the_first_entry_before_the_decision(client):
+    decision = pd.Timestamp(DECISION)
+    first = (decision - pd.Timedelta(days=200)).strftime("%Y-%m-%d")
+    assert get(client, "CVE-2023-1000")["first_exploitdb_date"] == first
+    assert get(client, "CVE-2023-1001")["first_exploitdb_date"] is None  # only after
+    assert get(client, "CVE-2023-1002")["first_exploitdb_date"] is None  # none at all
+    known = (decision - pd.Timedelta(days=100)).strftime("%Y-%m-%d")
+    assert get(client, "CVE-2023-0001")["first_exploitdb_date"] == known  # known KEV too

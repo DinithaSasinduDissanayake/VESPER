@@ -7,7 +7,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 import { useTimingData } from './data'
-import { day, shownLevel, whatItIs } from './format'
+import { day, reasonsOfDetail, shownLevel, whatItIs } from './format'
 import { LevelBadge, Reasons, RetrospectiveLabel } from './TimingDetail'
 import { LiveTab } from './LiveTab'
 import { MissingDataCard } from './TimingSection'
@@ -80,7 +80,7 @@ function UrgentTable({ data }: { data: TimingData }) {
                       <TableCell />
                       <TableCell colSpan={5} className="whitespace-normal">
                         <div className="flex flex-col gap-2 py-1">
-                          <Reasons detail={detail} />
+                          <Reasons {...reasonsOfDetail(detail)} />
                           <a
                             href={detail.nvd_url}
                             target="_blank"
@@ -99,9 +99,10 @@ function UrgentTable({ data }: { data: TimingData }) {
           </TableBody>
         </Table>
         <p className="mt-2 text-sm text-muted-foreground">
-          The list is in day-0 model order. Rank is among the scored vulnerabilities; "updated at day 7" means the
-          level and rank come from the day-7 forecast (which also uses GitHub proof-of-concept code) and are ranked
-          among the vulnerabilities that have it. Vulnerabilities with the same score share the same rank.
+          The list is ordered by the score that sets each level: the day-7 forecast (which also uses GitHub
+          proof-of-concept code) when a vulnerability has one, marked "updated at day 7", else the day-0 forecast.
+          Each rank is among the vulnerabilities with the same kind of forecast. Vulnerabilities with the same score
+          share the same rank.
         </p>
       </CardContent>
     </Card>

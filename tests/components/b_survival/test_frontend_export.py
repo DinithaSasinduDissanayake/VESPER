@@ -17,6 +17,7 @@ from vesper.components.b_survival.frontend_export import (
     main,
     plain_reasons,
     recent_kev,
+    top_by_level,
 )
 from vesper.components.b_survival.survival_table import OUTPUT_COLUMNS
 from vesper.config import load_settings
@@ -380,3 +381,32 @@ def test_with_the_listings_the_current_cves_get_the_l7_forecast(table, exploits,
         assert 0 < forecast["lm_percentile_30"] <= 1
         assert forecast["level"] == level_of(forecast["lm_percentile_30"])
         assert 1 <= forecast["rank"] <= forecast["rank_of"]
+    # The top list is in the order of the score that sets the level
+    shown = [
+        document["cves"]["current"][cve_id]["forecast"]["level_percentile"]
+        for cve_id in document["top"]
+    ]
+    assert shown == sorted(shown, reverse=True)
+    assert any(
+        document["cves"]["current"][cve_id]["forecast"]["level_source"] == "L7"
+        for cve_id in document["top"]
+    )
+
+
+def test_without_listings_the_top_list_is_in_day0_percentile_order(document):
+    shown = [document["cves"]["current"][i]["percentile"] for i in document["top"]]
+    assert shown == sorted(shown, reverse=True)
+
+
+def test_top_by_level_breaks_ties_by_the_raw_estimate_then_the_id():
+    class FakeScored:
+        frame = pd.DataFrame(
+            {
+                "status": ["available"] * 4 + ["not_eligible"],
+                "raw": [0.1, 0.3, 0.2, 0.2, 0.9],
+            },
+            index=pd.Index(["CVE-1", "CVE-2", "CVE-3", "CVE-0", "CVE-9"], name="cve_id"),
+        )
+
+    shown = pd.Series([0.9, 0.5, 0.5, 0.5, 1.0], index=FakeScored.frame.index)
+    assert top_by_level(FakeScored, shown, 4) == ["CVE-1", "CVE-2", "CVE-0", "CVE-3"]

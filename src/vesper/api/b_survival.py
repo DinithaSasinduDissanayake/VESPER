@@ -56,6 +56,7 @@ def _get_state() -> dict:
 def _load(settings=None, trained_through=None) -> dict:
     """Read the survival table and the PoC listings and fit B's models, as
     score_export.main does (same train rows, same decision time)."""
+    from vesper.components.b_survival.frontend_export import EXPLOITDB_FILE, load_exploits
     from vesper.components.b_survival.poc_history import LISTINGS_FILE_NAME, read_listings
     from vesper.components.b_survival.score_export import (
         fit_landmark_scoring_model,
@@ -88,8 +89,22 @@ def _load(settings=None, trained_through=None) -> dict:
     else:
         warnings.warn(f"{listings_path} not found: no L7 forecast", stacklevel=2)
     state = prepare(table, model, trained_through, landmark_model, landmark_train, listings)
+    exploits_path = folder / EXPLOITDB_FILE
+    state["first_exploitdb"] = (
+        first_exploitdb_dates(load_exploits(exploits_path), trained_through)
+        if exploits_path.is_file()
+        else {}
+    )
     state["load_seconds"] = round(time.perf_counter() - started, 1)
     return state
+
+
+def first_exploitdb_dates(exploits, decision_time) -> dict:
+    """Each CVE's first Exploit-DB entry published before the decision time, as
+    YYYY-MM-DD (the frontend JSON's evidence uses the same rule)."""
+    before = exploits[exploits["date_published"] < pd.Timestamp(decision_time)]
+    first = before.groupby("cve_id")["date_published"].min()
+    return {cve_id: stamp.strftime("%Y-%m-%d") for cve_id, stamp in first.items()}
 
 
 def prepare(
@@ -410,6 +425,7 @@ def answer(state: dict, info: dict) -> dict:
         "rank_of": None,
         "lm_percentile_30": None,
         "first_poc_date": None,
+        "first_exploitdb_date": state.get("first_exploitdb", {}).get(info["cve_id"]),
     }
     if scored is not None:
         body["first_poc_date"] = view.text(scored["extra"]["first_poc_date"])

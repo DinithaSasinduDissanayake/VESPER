@@ -77,6 +77,7 @@ export type CveCheck = {
   rank_of?: number | null
   lm_percentile_30?: number | null
   first_poc_date?: string | null
+  first_exploitdb_date?: string | null // first Exploit-DB entry before the decision time
   population: { label: string; curve: Point[] }
   trained_through: string
   note: string

@@ -190,51 +190,102 @@ def cve_detail(scored, table_row, exploits):
     }
 
 
-def forecast_blocks(table, scored, cve_ids, listings=None):
+def landmark_context(table, scored, listings=None):
+    """The L7 model and everything scored once on the full table at the decision time.
+
+    shown: each available CVE's level score, the percentile its level comes from:
+    lm_percentile_30 when L7 is used, else the day-0 percentile (the CSV score).
+    Without listings there is no L7 and shown is the day-0 percentile.
+    """
+    decision = scored.decision_time
+    available = scored.frame[scored.frame["status"] == ScoreStatus.AVAILABLE.value]
+    context = {
+        "landmark_model": None,
+        "landmark_train": None,
+        "repos": None,
+        "lm_means": None,
+        "lm_population": None,
+        "level_counts": None,
+        "shown": available["percentile"].astype(float),
+    }
+    if listings is None:
+        return context
+    landmark_model, landmark_train = fit_landmark_scoring_model(table, decision, listings)
+    repos = known_repos(listings, decision)
+    lm_means = landmark_model.features(landmark_train).mean()
+    # lm_percentile_30 ranks among every CVE with L7 used: score them all once
+    everything = build_timing_scores(
+        table, scored.model, decision_time=decision, trained_through=decision
+    )
+    full = build_extra_columns(
+        table,
+        everything,
+        decision,
+        scored.model,
+        scored.train,
+        landmark_model,
+        landmark_train,
+        None,
+        decision,
+        d0_means=scored.feature_means,
+        lm_means=lm_means,
+        repos=repos,
+    )
+    ids = [r.cve_id for r in everything]
+    percentile = scored.frame["percentile"].reindex(ids)
+    shown = pd.Series(
+        np.where(full["level_source"] == "L7", full["lm_percentile_30"], percentile.to_numpy()),
+        index=ids,
+        dtype=float,
+    )
+    levels = shown.map(level_of)
+    return context | {
+        "landmark_model": landmark_model,
+        "landmark_train": landmark_train,
+        "repos": repos,
+        "lm_means": lm_means,
+        "lm_population": landmark_population(full),
+        "level_counts": {name: int((levels == name).sum()) for name in ("High", "Medium", "Low")},
+        "shown": shown.reindex(available.index),
+    }
+
+
+def top_by_level(scored, shown, n=TOP_N):
+    """The n available CVEs with the highest level score (shown), so the list order
+    matches the levels and ranks shown; ties by the raw day-0 estimate, then CVE ID."""
+    available = scored.frame[scored.frame["status"] == ScoreStatus.AVAILABLE.value]
+    order = (
+        pd.DataFrame(
+            {"shown": shown.reindex(available.index), "raw": available["raw"].astype(float)}
+        )
+        .rename_axis("cve_id")
+        .reset_index()
+    )
+    order = order.sort_values(
+        ["shown", "raw", "cve_id"], ascending=[False, False, True], kind="stable"
+    )
+    return order["cve_id"].head(n).tolist()
+
+
+def forecast_blocks(table, scored, cve_ids, listings=None, context=None):
     """{cve_id: forecast} for the CVEs shown, with the numbers of the score export CSV
     (build_extra_columns at the same decision time): known_kev, the day-0 and L7
     30/90/365-day risks, the landmark fields, reason_1..3 and the S(t) curves.
 
     Returns (blocks, landmark model version or None, counts of the levels shown or
     None): with the L7 model, the level of a CVE with L7 used is from lm_percentile_30.
+    context: landmark_context(table, scored, listings), if already computed.
     """
     from vesper.components.b_survival import forecast_view as view
 
     decision = scored.decision_time
-    landmark_model = landmark_train = repos = None
-    if listings is not None:
-        landmark_model, landmark_train = fit_landmark_scoring_model(table, decision, listings)
-    if listings is not None:
-        repos = known_repos(listings, decision)
-    lm_means = landmark_model.features(landmark_train).mean() if landmark_model else None
-    lm_population = level_counts = None
-    if landmark_model is not None:
-        # lm_percentile_30 ranks among every CVE with L7 used: score them all once
-        everything = build_timing_scores(
-            table, scored.model, decision_time=decision, trained_through=decision
-        )
-        full = build_extra_columns(
-            table,
-            everything,
-            decision,
-            scored.model,
-            scored.train,
-            landmark_model,
-            landmark_train,
-            None,
-            decision,
-            d0_means=scored.feature_means,
-            lm_means=lm_means,
-            repos=repos,
-        )
-        lm_population = landmark_population(full)
-        # The level each CVE shows: from lm_percentile_30 when L7 is used, else day-0
-        percentile = scored.frame["percentile"].reindex([r.cve_id for r in everything])
-        shown = np.where(
-            full["level_source"] == "L7", full["lm_percentile_30"], percentile.to_numpy()
-        )
-        levels = pd.Series(shown).map(level_of)
-        level_counts = {name: int((levels == name).sum()) for name in ("High", "Medium", "Low")}
+    context = context or landmark_context(table, scored, listings)
+    landmark_model = context["landmark_model"]
+    landmark_train = context["landmark_train"]
+    repos = context["repos"]
+    lm_means = context["lm_means"]
+    lm_population = context["lm_population"]
+    level_counts = context["level_counts"]
     subset = table[table["cve_id"].isin(set(cve_ids))].reset_index(drop=True)
     records = build_timing_scores(
         subset, scored.model, decision_time=decision, trained_through=decision
@@ -754,14 +805,14 @@ def build_export(
     backtest = Scored(table, BACKTEST_DECISION)
     by_id = table.set_index("cve_id", drop=False)
 
-    available = current.frame[current.frame["status"] == ScoreStatus.AVAILABLE.value]
-    top_ids = available.sort_values("raw", ascending=False).head(TOP_N).index.tolist()
+    context = landmark_context(table, current, listings)
+    top_ids = top_by_level(current, context["shown"])
     current_ids = [i for i in dict.fromkeys(sample_ids + top_ids) if i in by_id.index]
     listed_ids = listed_in_window(table, BACKTEST_DECISION)
     results = {**evaluate_results(models_dir, current), "kaplan_meier": kaplan_meier_points(table)}
     current_details = {i: cve_detail(current, by_id.loc[i], exploits) for i in current_ids}
     forecasts, landmark_version, shown_counts = forecast_blocks(
-        table, current, current_ids, listings
+        table, current, current_ids, listings, context
     )
     for cve_id, detail in current_details.items():
         detail["forecast"] = forecasts.get(cve_id)

@@ -18,9 +18,9 @@ import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
-import { LineChart } from './charts'
-import type { ShownLevel } from './format'
-import { KnownKev, LevelBadge, LevelLine } from './TimingDetail'
+import { LineChart, SurvivalChart } from './charts'
+import { timelineOfCheck, type ShownLevel } from './format'
+import { KnownKev, LevelBadge, LevelLine, Timeline } from './TimingDetail'
 
 // Eligible demo CVEs with clearly different results, plus one of each "no estimate" case.
 const DEMO_CVES = [
@@ -124,21 +124,25 @@ function EstimateView({ result, whatIf }: { result: CveCheck; whatIf: boolean })
             <LevelLine shown={level} />
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
-            {level.source === 'L7' ? 'From the updated day-7 forecast. ' : ''}A rank, not a probability. Chart and
-            drivers: day-0 model (×{estimate.relative_risk.toFixed(2)} risk).
+            {level.source === 'L7' ? 'From the updated day-7 forecast. ' : ''}A rank, not a probability. Drivers:
+            day-0 model (×{estimate.relative_risk.toFixed(2)} risk).
           </p>
         </div>
       </div>
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <LineChart
-          points={estimate.curve}
-          compare={{ points: population, label: result.population.label, mainLabel: whatIf ? 'This what-if CVE' : 'This CVE' }}
-          title="Model estimate of the chance of a KEV listing by days since publication"
-          xLabel="Days since publication"
-          yLabel="Chance listed in KEV"
-          yDomain={[0, top * 1.1]}
-          formatY={(value) => percent(value)}
-        />
+        {result.curves ? (
+          <SurvivalChart curves={result.curves} />
+        ) : (
+          <LineChart
+            points={estimate.curve}
+            compare={{ points: population, label: result.population.label, mainLabel: whatIf ? 'This what-if CVE' : 'This CVE' }}
+            title="Model estimate of the chance of a KEV listing by days since publication"
+            xLabel="Days since publication"
+            yLabel="Chance listed in KEV"
+            yDomain={[0, top * 1.1]}
+            formatY={(value) => percent(value)}
+          />
+        )}
         <Table>
           <TableHeader>
             <TableRow>
@@ -236,9 +240,10 @@ function CheckCard({ info }: { info: ModelInfo | null }) {
         )}
         {result?.published && (
           <p className="text-sm text-muted-foreground">
-            {result.cve_id} · published {result.published} ({result.age_days} days before {result.trained_through})
+            {result.cve_id} · published {result.published} ({result.age_days} {result.age_days === 1 ? 'day' : 'days'} before {result.trained_through})
           </p>
         )}
+        {result?.published && !whatIf && <Timeline dates={timelineOfCheck(result)} />}
         {features && features.cvss_base_score !== null && result?.estimate && (
           <WhatIfForm features={features} info={info} onChange={(next) => void change(next)} />
         )}
