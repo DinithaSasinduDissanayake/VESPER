@@ -4,8 +4,8 @@
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import type { QueueItem } from '@/queue/types'
 import { REGENERATE_COMMAND, useTimingData } from './data'
-import { chanceText, day } from './format'
-import { LevelBadge, Reasons, RetrospectiveLabel } from './TimingDetail'
+import { day, isKnownKev, shownLevel } from './format'
+import { KnownKev, LevelLine, Reasons, RetrospectiveLabel } from './TimingDetail'
 
 export function MissingDataCard({ message }: { message: string }) {
   return (
@@ -25,28 +25,31 @@ export function MissingDataCard({ message }: { message: string }) {
 
 export function TimingSection({ item }: { item: QueueItem }) {
   const state = useTimingData()
-  const detail = state.status === 'ready' ? state.data.cves.current[item.vulnerability.cve_id] : undefined
+  const id = item.vulnerability.cve_id
+  const cves = state.status === 'ready' ? state.data.cves : undefined
+  const current = cves?.current[id]
+  const detail = current ?? cves?.backtest[id]
 
   if (state.status === 'error') return <MissingDataCard message={state.message} />
   if (!detail) return null
+  const backtest = !current
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex flex-wrap items-center gap-2">
-          Exploit timing <RetrospectiveLabel />
+          Exploit timing{' '}
+          <RetrospectiveLabel text={backtest ? `back-test (scored ${day(detail.decision_time)})` : undefined} />
         </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        <div className="flex items-center gap-3">
-          <LevelBadge level={detail.level} status={detail.status} />
-          {detail.raw_30d !== null && (
-            <span>
-              <strong className="text-lg">{chanceText(detail.raw_30d)}</strong>{' '}
-              <span className="text-muted-foreground">estimated chance of joining CISA's attacked list (KEV) in 30 days</span>
-            </span>
-          )}
-        </div>
-        <Reasons detail={detail} />
+        {isKnownKev(detail) ? (
+          <KnownKev date={detail.kev?.date} />
+        ) : (
+          <>
+            <LevelLine shown={shownLevel(detail)} status={detail.status} />
+            <Reasons detail={detail} />
+          </>
+        )}
         <p className="text-sm text-muted-foreground">As of {day(detail.decision_time)}.</p>
       </CardContent>
     </Card>

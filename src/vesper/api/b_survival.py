@@ -99,8 +99,10 @@ def prepare(
     decision time, as in the score export."""
     from vesper.components.b_survival.score_export import (
         COHORT,
+        build_extra_columns,
         build_timing_scores,
         known_repos,
+        landmark_population,
         percentile_scores,
         scoring_train,
     )
@@ -119,6 +121,26 @@ def prepare(
     cohort = filter_cohort(table, COHORT)
     cohort = cohort[cohort["cvss_base_score"].notna()]
     use_landmark = landmark_model is not None and listings is not None
+    repos = known_repos(listings, trained_through) if listings is not None else None
+    lm_means = landmark_model.features(landmark_train).mean() if use_landmark else None
+    # lm_percentile_30 ranks among every CVE with L7 used: score them all once
+    lm_population = None
+    if use_landmark:
+        extra = build_extra_columns(
+            table,
+            records,
+            trained_through,
+            model,
+            train,
+            landmark_model,
+            landmark_train,
+            None,
+            trained_through,
+            d0_means=model.features(train).mean(),
+            lm_means=lm_means,
+            repos=repos,
+        )
+        lm_population = landmark_population(extra)
     return {
         "model": model,
         "table": table.set_index("cve_id", drop=False),
@@ -127,8 +149,9 @@ def prepare(
         "feature_means": model.features(train).mean(),
         "landmark_model": landmark_model if use_landmark else None,
         "landmark_train": landmark_train if use_landmark else None,
-        "landmark_means": landmark_model.features(landmark_train).mean() if use_landmark else None,
-        "repos": known_repos(listings, trained_through) if use_landmark else None,
+        "landmark_means": lm_means,
+        "repos": repos,
+        "lm_population": lm_population,
         "population_scores": population,
         "scores": scores,  # the CSV score (30-day percentile) of each available CVE
         "population_curve": _kaplan_meier(
@@ -211,6 +234,7 @@ def forecast(state: dict, cve_id: str) -> dict | None:
         d0_means=state["feature_means"],
         lm_means=state["landmark_means"],
         repos=state["repos"],
+        lm_population=state["lm_population"],
     )
     return {"row": one, "record": records[0], "extra": extra.iloc[0]}
 
@@ -379,7 +403,16 @@ def answer(state: dict, info: dict) -> dict:
         "landmark": None,
         "reasons": [],
         "curves": None,
+        "level": None,
+        "level_source": None,
+        "level_percentile": None,
+        "rank": None,
+        "rank_of": None,
+        "lm_percentile_30": None,
+        "first_poc_date": None,
     }
+    if scored is not None:
+        body["first_poc_date"] = view.text(scored["extra"]["first_poc_date"])
     if scored is None or info["known_kev"]:
         return body | common(state)
     record, extra, row = scored["record"], scored["extra"], scored["row"]
@@ -388,6 +421,9 @@ def answer(state: dict, info: dict) -> dict:
     if record.status is ScoreStatus.AVAILABLE:
         score = state["scores"].get(info["cve_id"])
         body["score"] = score
+        body |= view.level_fields(
+            extra, score, record.score, state["population_scores"], state["lm_population"]
+        )
         body["estimate"] = estimate(state, row, info["age_days"], view.d0_fields(extra), score)
         used = view.uses_landmark(extra)
         body["curves"] = view.survival_curves(

@@ -84,6 +84,9 @@ EXTRA_COLUMNS = [
     "reason_3",
     f"poc_repos_by_L{LANDMARK_DAYS}",
     f"days_since_first_poc_at_L{LANDMARK_DAYS}",
+    "lm_percentile_30",
+    "level_source",
+    "first_poc_date",
 ]
 REASON_TOO_YOUNG = (
     f"Younger than {LANDMARK_DAYS} days: the updated (L{LANDMARK_DAYS}) forecast starts on "
@@ -104,6 +107,14 @@ EXTRA_SEMANTICS = {
     "reason_<n>": "Plain-word reasons from the factors that raise the risk most "
     "(coef x (value - train mean)); from the L7 model when it is used, else day-0.",
     "poc_repos_by_L7, days_since_first_poc_at_L7": "The L7 PoC inputs (as-known).",
+    "lm_percentile_30": "Percentile of lm_risk_30d among the CVEs with landmark_used = L7 "
+    "(rank / N, average ranks for ties within 1e-9 relative, in (0, 1]). Empty when L7 "
+    "is not used.",
+    "level_source": "Which percentile gives the High/Medium/Low level: L7 (lm_percentile_30) "
+    "when landmark_used = L7, day0 (score) for the other available CVEs, else empty.",
+    "first_poc_date": "Day of the first GitHub PoC repo nomi-sec had listed before the "
+    "decision time (as-known listings, forks left out). Empty without a listing or "
+    "without the listings cache.",
 }
 LANDMARK_CONDITIONING = (
     "lm_risk_<h>d is conditional on the CVE's current age, like d0_risk_<h>d: the chance "
@@ -179,12 +190,15 @@ def build_extra_columns(
     d0_means=None,
     lm_means=None,
     repos=None,
+    lm_population=None,
 ):
     """The EXTRA_COLUMNS for the records of build_timing_scores, in the same order.
 
     d0_means, lm_means and repos may be given to skip recomputing them (the API
     scores one CVE at a time): the train feature means of each model, and
-    known_repos(listings, decision_time).
+    known_repos(listings, decision_time). lm_population is the sorted lm_risk_30d of
+    every CVE with L7 used; lm_percentile_30 is then the rank among them (with the
+    CVE itself in it). Without it the rows given are the population.
     """
     decision = pd.Timestamp(decision_time).tz_convert("UTC")
     rows = table[table["published_at"] < decision].reset_index(drop=True)
@@ -220,7 +234,7 @@ def build_extra_columns(
     lm_status[young] = ScoreStatus.ABSTAINED.value
     lm_reason[young] = REASON_TOO_YOUNG
     old_enough = candidates & ~young
-    if landmark_model is not None and old_enough.any() and repos is None:
+    if repos is None and listings is not None:
         repos = known_repos(listings, decision)
     if landmark_model is None:
         lm_status[old_enough] = ScoreStatus.ABSTAINED.value
@@ -254,6 +268,13 @@ def build_extra_columns(
         late = has_30 & (days - LANDMARK_DAYS > LATE_NVD_DAYS)
         lm_reason[idx[late]] = REASON_LATE_NVD
     out.loc[lm_used, "landmark_used"] = f"L{LANDMARK_DAYS}"
+    lm_30 = out.loc[lm_used, f"lm_risk_{RISK_HORIZONS[0]}d"].to_numpy(dtype=float)
+    out["lm_percentile_30"] = np.nan
+    if lm_used.any():
+        population = np.sort(lm_30) if lm_population is None else lm_population
+        out.loc[lm_used, "lm_percentile_30"] = rank_in(population, lm_30)
+    out["level_source"] = np.where(lm_used, "L7", np.where(available, "day0", None))
+    out["first_poc_date"] = first_poc_dates(rows["cve_id"], repos)
     out["lm_status"] = lm_status
     out["lm_reason"] = lm_reason
     if trained_through is not None:
@@ -369,6 +390,37 @@ def percentile_ranks(values):
     if not np.isfinite(values).all():
         raise ValueError("Percentiles need finite values")
     return (values.rank(method="average") / len(values)).to_numpy()
+
+
+TIE_TOLERANCE = 1e-9
+
+
+def rank_in(population, values):
+    """percentile_ranks of values that are part of the sorted population: the
+    average rank of each value's ties, / N. Values within TIE_TOLERANCE (relative)
+    count as ties: one CVE scored alone can differ from the full run by ~1e-16."""
+    population = np.asarray(population, dtype=float)
+    values = np.asarray(values, dtype=float)
+    below = np.searchsorted(population, values * (1 - TIE_TOLERANCE), side="left")
+    up_to = np.searchsorted(population, values * (1 + TIE_TOLERANCE), side="right")
+    return (below + (up_to - below + 1) / 2) / len(population)
+
+
+def landmark_population(extra):
+    """Sorted lm_risk_30d of the rows of build_extra_columns with L7 used: the
+    population of lm_percentile_30, for scoring a few CVEs at a time."""
+    used = extra["landmark_used"] == f"L{LANDMARK_DAYS}"
+    values = extra.loc[used, f"lm_risk_{RISK_HORIZONS[0]}d"].to_numpy(dtype=float)
+    return np.sort(values, kind="stable")
+
+
+def first_poc_dates(cve_ids, repos):
+    """ISO day of each CVE's first as-known PoC repo, or None (repos None: unknown)."""
+    if repos is None:
+        return [None] * len(cve_ids)
+    first = repos.groupby("cve_id")["created_at"].min()
+    days = pd.Series(list(cve_ids)).map(first)
+    return [None if pd.isna(d) else d.date().isoformat() for d in days]
 
 
 def percentile_scores(records, trained_through):

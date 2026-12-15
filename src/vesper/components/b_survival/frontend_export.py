@@ -30,6 +30,7 @@ from vesper.components.b_survival.score_export import (
     fit_landmark_scoring_model,
     known_repos,
     landmark_model_version,
+    landmark_population,
     percentile_scores,
     start_of_day,
 )
@@ -194,7 +195,8 @@ def forecast_blocks(table, scored, cve_ids, listings=None):
     (build_extra_columns at the same decision time): known_kev, the day-0 and L7
     30/90/365-day risks, the landmark fields, reason_1..3 and the S(t) curves.
 
-    Returns (blocks, landmark model version or None).
+    Returns (blocks, landmark model version or None, counts of the levels shown or
+    None): with the L7 model, the level of a CVE with L7 used is from lm_percentile_30.
     """
     from vesper.components.b_survival import forecast_view as view
 
@@ -202,13 +204,45 @@ def forecast_blocks(table, scored, cve_ids, listings=None):
     landmark_model = landmark_train = repos = None
     if listings is not None:
         landmark_model, landmark_train = fit_landmark_scoring_model(table, decision, listings)
-        repos = known_repos(listings, decision) if landmark_model is not None else None
+    if listings is not None:
+        repos = known_repos(listings, decision)
+    lm_means = landmark_model.features(landmark_train).mean() if landmark_model else None
+    lm_population = level_counts = None
+    if landmark_model is not None:
+        # lm_percentile_30 ranks among every CVE with L7 used: score them all once
+        everything = build_timing_scores(
+            table, scored.model, decision_time=decision, trained_through=decision
+        )
+        full = build_extra_columns(
+            table,
+            everything,
+            decision,
+            scored.model,
+            scored.train,
+            landmark_model,
+            landmark_train,
+            None,
+            decision,
+            d0_means=scored.feature_means,
+            lm_means=lm_means,
+            repos=repos,
+        )
+        lm_population = landmark_population(full)
+        # The level each CVE shows: from lm_percentile_30 when L7 is used, else day-0
+        percentile = scored.frame["percentile"].reindex([r.cve_id for r in everything])
+        shown = np.where(
+            full["level_source"] == "L7", full["lm_percentile_30"], percentile.to_numpy()
+        )
+        levels = pd.Series(shown).map(level_of)
+        level_counts = {name: int((levels == name).sum()) for name in ("High", "Medium", "Low")}
     subset = table[table["cve_id"].isin(set(cve_ids))].reset_index(drop=True)
     records = build_timing_scores(
         subset, scored.model, decision_time=decision, trained_through=decision
     )
     if not records:
-        return {}, None
+        return {}, None, level_counts
+    available = scored.frame[scored.frame["status"] == ScoreStatus.AVAILABLE.value]
+    d0_population = np.sort(available["raw"].to_numpy(dtype=float), kind="stable")
     extra = build_extra_columns(
         subset,
         records,
@@ -220,7 +254,9 @@ def forecast_blocks(table, scored, cve_ids, listings=None):
         None,
         decision,
         d0_means=scored.feature_means,
+        lm_means=lm_means,
         repos=repos,
+        lm_population=lm_population,
     )
     rows = subset[subset["published_at"] < pd.Timestamp(decision)].reset_index(drop=True)
     decision_day = pd.Timestamp(decision).normalize()
@@ -233,6 +269,13 @@ def forecast_blocks(table, scored, cve_ids, listings=None):
             "landmark": None,
             "reasons": [],
             "curves": None,
+            "level": None,
+            "level_source": None,
+            "level_percentile": None,
+            "rank": None,
+            "rank_of": None,
+            "lm_percentile_30": None,
+            "first_poc_date": view.text(fields["first_poc_date"]),
         }
         if not block["known_kev"]:
             block["landmark"] = view.landmark_fields(fields)
@@ -242,6 +285,13 @@ def forecast_blocks(table, scored, cve_ids, listings=None):
             age = int((decision_day - row["published_at"].iloc[0].normalize()).days)
             used = view.uses_landmark(fields)
             block["d0_risk"] = view.d0_fields(fields)
+            block |= view.level_fields(
+                fields,
+                scored.frame.loc[record.cve_id, "percentile"],
+                record.score,
+                d0_population,
+                lm_population,
+            )
             block["curves"] = view.survival_curves(
                 scored.model,
                 row,
@@ -251,7 +301,7 @@ def forecast_blocks(table, scored, cve_ids, listings=None):
             )
         blocks[record.cve_id] = block
     version = landmark_model_version(decision) if landmark_model is not None else None
-    return blocks, version
+    return blocks, version, level_counts
 
 
 # ---------------------------------------------------------------------------
@@ -710,7 +760,9 @@ def build_export(
     listed_ids = listed_in_window(table, BACKTEST_DECISION)
     results = {**evaluate_results(models_dir, current), "kaplan_meier": kaplan_meier_points(table)}
     current_details = {i: cve_detail(current, by_id.loc[i], exploits) for i in current_ids}
-    forecasts, landmark_version = forecast_blocks(table, current, current_ids, listings)
+    forecasts, landmark_version, shown_counts = forecast_blocks(
+        table, current, current_ids, listings
+    )
     for cve_id, detail in current_details.items():
         detail["forecast"] = forecasts.get(cve_id)
     backtest_details = {
@@ -756,7 +808,9 @@ def build_export(
         "levels": {
             "rule": "High = top 5% of scored vulnerabilities, Medium = next 15%, Low = the rest",
             "cutoffs": dict(LEVEL_CUTOFFS),
-            "counts": {name: int((levels == name).sum()) for name in ("High", "Medium", "Low")},
+            "counts": shown_counts
+            or {name: int((levels == name).sum()) for name in ("High", "Medium", "Low")},
+            "source": "L7 when used, else day-0" if shown_counts else "day-0",
         },
         "top": top_ids,
         "cves": {"current": current_details, "backtest": backtest_details},

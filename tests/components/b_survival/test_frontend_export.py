@@ -352,6 +352,10 @@ def test_every_current_cve_has_a_forecast_with_the_export_numbers(document, tabl
         assert forecast["curves"]["L7"] is None  # no listings given
         assert forecast["landmark"]["landmark_used"] == "none"
         assert 1 <= len(forecast["reasons"]) <= 3
+        assert forecast["level_source"] == "day0"
+        assert forecast["level"] == detail["level"] == level_of(detail["percentile"])
+        assert forecast["rank"] == detail["rank"]
+        assert forecast["first_poc_date"] is None  # no listings given
     assert "conditional on the CVE's current age" in document["meta"]["forecast_note"]
     assert "not probabilities" in document["meta"]["calibration_note"]
 
@@ -371,3 +375,8 @@ def test_with_the_listings_the_current_cves_get_the_l7_forecast(table, exploits,
     for forecast in used:
         assert forecast["curves"]["L7"][0] == [7, 1.0]
         assert 0 < forecast["landmark"]["lm_risk"]["30"] < 1
+        assert forecast["level_source"] == "L7"
+        assert forecast["level_percentile"] == forecast["lm_percentile_30"]
+        assert 0 < forecast["lm_percentile_30"] <= 1
+        assert forecast["level"] == level_of(forecast["lm_percentile_30"])
+        assert 1 <= forecast["rank"] <= forecast["rank_of"]

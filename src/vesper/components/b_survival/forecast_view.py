@@ -10,7 +10,11 @@ import numpy as np
 import pandas as pd
 
 from vesper.components.b_survival.landmark import landmark_features
-from vesper.components.b_survival.score_export import LANDMARK_DAYS, RISK_HORIZONS
+from vesper.components.b_survival.score_export import (
+    LANDMARK_DAYS,
+    RISK_HORIZONS,
+    TIE_TOLERANCE,
+)
 
 CURVE_DAYS = 365  # the curves run from publication day 0 to at least day 365
 CURVE_STEP = 5  # one point every 5 days (more for an old CVE)
@@ -92,3 +96,40 @@ def reason_list(extra):
 
 def uses_landmark(extra):
     return extra["landmark_used"] == f"L{LANDMARK_DAYS}"
+
+
+def rank_min(population, value):
+    """1 + the number of the sorted population above value: ties (within
+    TIE_TOLERANCE, relative) share a rank."""
+    population = np.asarray(population, dtype=float)
+    above = len(population) - np.searchsorted(population, value * (1 + TIE_TOLERANCE), "right")
+    return int(above + 1)
+
+
+def level_fields(extra, score, raw_30d, d0_population, lm_population):
+    """The High/Medium/Low level with its source, percentile and rank.
+
+    level_source L7: from lm_percentile_30, ranked among the CVEs with L7 used;
+    day0: from the CSV score, ranked among the available CVEs by raw 30-day estimate.
+    """
+    from vesper.components.b_survival.frontend_export import level_of
+
+    source = text(extra["level_source"])
+    percentile = rank = rank_of = None
+    if source == f"L{LANDMARK_DAYS}":
+        percentile = number(extra["lm_percentile_30"])
+        rank = rank_min(lm_population, float(extra[f"lm_risk_{RISK_HORIZONS[0]}d"]))
+        rank_of = len(lm_population)
+    elif source == "day0" and score is not None:
+        percentile = float(score)
+        rank = rank_min(d0_population, float(raw_30d))
+        rank_of = len(d0_population)
+    return {
+        "level": level_of(percentile),
+        "level_source": source,
+        "level_percentile": percentile,
+        "rank": rank,
+        "rank_of": rank_of,
+        "lm_percentile_30": number(extra["lm_percentile_30"]),
+        "first_poc_date": text(extra["first_poc_date"]),
+    }

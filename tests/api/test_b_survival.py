@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from vesper.api import b_survival
 from vesper.api.main import app
 from vesper.components.b_survival import score_export
+from vesper.components.b_survival.frontend_export import level_of
 from vesper.components.b_survival.reasons import NO_RAISING_FACTOR
 from vesper.config import load_settings
 
@@ -126,6 +127,18 @@ def test_the_api_gives_the_csv_numbers(client, data, cve_id):
         assert same(landmark["lm_risk"][h], csv[f"lm_risk_{h}d"])
     assert same(landmark["poc_repos_by_L7"], csv["poc_repos_by_L7"])
     assert same(landmark["days_since_first_poc_at_L7"], csv["days_since_first_poc_at_L7"])
+    assert body["lm_percentile_30"] == (
+        None if pd.isna(csv["lm_percentile_30"]) else pytest.approx(csv["lm_percentile_30"])
+    )
+    assert body["level_source"] == (None if pd.isna(csv["level_source"]) else csv["level_source"])
+    assert body["first_poc_date"] == (
+        None if pd.isna(csv["first_poc_date"]) else csv["first_poc_date"]
+    )
+    if body["level_source"] == "L7":
+        assert body["level_percentile"] == body["lm_percentile_30"]
+    elif body["level_source"] == "day0":
+        assert body["level_percentile"] == body["score"]
+    assert body["level"] == level_of(body["level_percentile"])
 
 
 def test_the_five_cves_cover_every_case(data):
@@ -345,3 +358,20 @@ def test_missing_data_is_503(client, monkeypatch, tmp_path):
     response = client.get("/api/b/model")
     assert response.status_code == 503
     assert "survival_table" in response.json()["detail"]
+
+
+def test_every_l7_cve_has_the_csv_lm_percentile(client, data):
+    csv = data["csv"]
+    used = csv.index[csv["landmark_used"] == "L7"]
+    assert len(used) > 10
+    for cve_id in used[:15]:
+        body = get(client, cve_id)
+        assert body["lm_percentile_30"] == pytest.approx(csv.loc[cve_id, "lm_percentile_30"])
+        assert body["level_source"] == "L7"
+        assert 1 <= body["rank"] <= body["rank_of"] == len(used)
+
+
+def test_a_known_kev_cve_has_no_level(client):
+    body = get(client, "CVE-2023-0001")
+    assert body["level"] is None
+    assert body["level_source"] is None

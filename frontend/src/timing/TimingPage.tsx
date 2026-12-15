@@ -7,7 +7,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 import { useTimingData } from './data'
-import { chanceText, day, whatItIs } from './format'
+import { day, shownLevel, whatItIs } from './format'
 import { LevelBadge, Reasons, RetrospectiveLabel } from './TimingDetail'
 import { LiveTab } from './LiveTab'
 import { MissingDataCard } from './TimingSection'
@@ -37,12 +37,13 @@ function UrgentTable({ data }: { data: TimingData }) {
               <TableHead>Vulnerability</TableHead>
               <TableHead>Software</TableHead>
               <TableHead>Published</TableHead>
-              <TableHead className="text-right whitespace-normal">30-day chance</TableHead>
+              <TableHead className="whitespace-normal">Rank</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {data.top.map((id) => {
+            {data.top.map((id, index) => {
               const detail = data.cves.current[id]
+              const shown = shownLevel(detail)
               const open = openId === id
               return (
                 <Fragment key={id}>
@@ -51,16 +52,28 @@ function UrgentTable({ data }: { data: TimingData }) {
                     onClick={() => setOpenId(open ? null : id)}
                     aria-expanded={open}
                   >
-                    <TableCell className="text-right">{detail.rank ?? '—'}</TableCell>
+                    <TableCell className="text-right">{index + 1}</TableCell>
                     <TableCell>
-                      <LevelBadge level={detail.level} status={detail.status} />
+                      <LevelBadge level={shown.level} status={detail.status} />
                     </TableCell>
                     <TableCell className="font-mono">{id}</TableCell>
                     <TableCell className="w-full max-w-0 whitespace-normal" title={whatItIs(detail)}>
                       <span className="line-clamp-2 break-words">{whatItIs(detail)}</span>
                     </TableCell>
                     <TableCell>{detail.published}</TableCell>
-                    <TableCell className="text-right font-medium">{chanceText(detail.raw_30d)}</TableCell>
+                    <TableCell className="whitespace-nowrap">
+                      <span className="flex flex-col">
+                        <span className="font-medium">
+                          {shown.rank === null ? '—' : `#${shown.rank.toLocaleString()}`}
+                          {shown.rankOf !== null && (
+                            <span className="font-normal text-muted-foreground"> of {shown.rankOf.toLocaleString()}</span>
+                          )}
+                        </span>
+                        {shown.source === 'L7' && (
+                          <span className="text-xs text-muted-foreground">updated at day 7</span>
+                        )}
+                      </span>
+                    </TableCell>
                   </TableRow>
                   {open && (
                     <TableRow className="bg-muted/30 hover:bg-muted/30">
@@ -86,7 +99,9 @@ function UrgentTable({ data }: { data: TimingData }) {
           </TableBody>
         </Table>
         <p className="mt-2 text-sm text-muted-foreground">
-          Vulnerabilities with the same score share the same number.
+          The list is in day-0 model order. Rank is among the scored vulnerabilities; "updated at day 7" means the
+          level and rank come from the day-7 forecast (which also uses GitHub proof-of-concept code) and are ranked
+          among the vulnerabilities that have it. Vulnerabilities with the same score share the same rank.
         </p>
       </CardContent>
     </Card>
@@ -135,7 +150,9 @@ function UrgentTab({ data }: { data: TimingData }) {
         As of <strong className="text-foreground">{day(data.meta.decision_time)}</strong>. Levels:{' '}
         <strong className="text-foreground">High</strong> = top 5% of all scored vulnerabilities (
         {data.levels.counts.High.toLocaleString()}), <strong className="text-foreground">Medium</strong> = next 15%,{' '}
-        <strong className="text-foreground">Low</strong> = the rest. The 30-day chance is an estimate for ranking.
+        <strong className="text-foreground">Low</strong> = the rest. Levels rank vulnerabilities; they are not
+        probabilities. A vulnerability at least 7 days old gets its level from the updated day-7 forecast when
+        that forecast is available.
       </p>
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_17rem] 2xl:grid-cols-[minmax(0,1fr)_20rem]">
         <UrgentTable data={data} />

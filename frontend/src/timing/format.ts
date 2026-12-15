@@ -1,5 +1,5 @@
 // Small formatting helpers for the Exploit timing views.
-import type { Band } from './types'
+import type { Band, Level, TimingDetail } from './types'
 
 export function day(iso: string): string {
   return iso.slice(0, 10)
@@ -27,7 +27,32 @@ export function whatItIs(detail: { product: string | null; vendor: string | null
   return detail.description ?? '—'
 }
 
-// The exact 30-day number, for example "0.601%".
-export function chanceText(value: number | null): string {
-  return value === null ? '—' : `${(value * 100).toFixed(3)}%`
+// High / Medium / Low from a percentile, as frontend_export.level_of: High = top 5%,
+// Medium = next 15%, Low = the rest.
+export function levelOfPercentile(percentile: number | null | undefined): Level | null {
+  if (percentile === null || percentile === undefined) return null
+  if (percentile >= 0.95) return 'High'
+  if (percentile >= 0.8) return 'Medium'
+  return 'Low'
+}
+
+// The level shown for a CVE: the forecast's (L7 when it is used, else day-0) when the
+// JSON has one, else the day-0 level of the detail (back-test CVEs).
+export type ShownLevel = {
+  level: Level | null
+  rank: number | null
+  rankOf: number | null
+  source: 'day0' | 'L7' | null
+}
+
+export function shownLevel(detail: TimingDetail): ShownLevel {
+  const forecast = detail.forecast
+  if (forecast) {
+    return { level: forecast.level, rank: forecast.rank, rankOf: forecast.rank_of, source: forecast.level_source }
+  }
+  return { level: detail.level, rank: detail.rank, rankOf: detail.rank_of, source: detail.level ? 'day0' : null }
+}
+
+export function isKnownKev(detail: TimingDetail): boolean {
+  return detail.forecast?.known_kev ?? detail.status === 'already_exploited'
 }

@@ -24,7 +24,9 @@ from vesper.components.b_survival.score_export import (
     fit_landmark_scoring_model,
     known_repos,
     landmark_model_version,
+    landmark_population,
     main,
+    percentile_ranks,
     percentile_scores,
     scoring_train,
 )
@@ -356,3 +358,65 @@ def test_precomputed_means_and_repos_give_the_same_columns(scored, table, listin
         repos=known_repos(listings, DECISION),
     )
     pd.testing.assert_frame_equal(extra.set_index(scored["extra"].index), scored["extra"])
+
+
+# --- first_poc_date, lm_percentile_30, level_source ------------------------------
+
+
+def test_first_poc_date_is_the_first_as_known_listing(scored):
+    extra = scored["extra"]
+    assert extra.loc["CVE-2023-1000", "first_poc_date"] == "2023-09-03"
+    assert extra.loc["CVE-2023-1001", "first_poc_date"] == "2021-09-01"
+    # Listed only after the decision time: not known yet
+    assert pd.isna(extra.loc["CVE-2023-1002", "first_poc_date"])
+
+
+def test_first_poc_date_is_empty_without_the_listings(scored, table):
+    extra = build_extra_columns(
+        table, scored["records"], DECISION, scored["model"], scored["train"]
+    )
+    assert extra["first_poc_date"].isna().all()
+
+
+def test_lm_percentile_30_ranks_the_l7_cves_only(scored):
+    extra = scored["extra"]
+    used = extra["landmark_used"] == "L7"
+    assert used.sum() > 10
+    # rank / N with average ranks for ties; values equal up to rounding are ties
+    expected = percentile_ranks(extra.loc[used, "lm_risk_30d"].astype(float).round(14))
+    np.testing.assert_allclose(extra.loc[used, "lm_percentile_30"].astype(float), expected)
+    assert extra.loc[~used, "lm_percentile_30"].isna().all()
+    assert extra.loc[used, "lm_percentile_30"].max() == 1
+
+
+def test_level_source_is_l7_when_used_else_day0_for_available(scored):
+    extra = scored["extra"]
+    status = pd.Series([r.status.value for r in scored["records"]], index=extra.index)
+    used = extra["landmark_used"] == "L7"
+    assert (extra.loc[used, "level_source"] == "L7").all()
+    assert (extra.loc[~used & (status == "available"), "level_source"] == "day0").all()
+    assert extra.loc[status != "available", "level_source"].isna().all()
+
+
+def test_one_cve_with_the_population_gets_the_full_table_percentile(scored, table, listings):
+    population = landmark_population(scored["extra"].reset_index(drop=True))
+    for cve_id in ("CVE-2023-1000", "CVE-2023-1001"):
+        one = table[table["cve_id"] == cve_id].reset_index(drop=True)
+        records = build_timing_scores(
+            one, scored["model"], decision_time=DECISION, trained_through=DECISION
+        )
+        extra = build_extra_columns(
+            one,
+            records,
+            DECISION,
+            scored["model"],
+            scored["train"],
+            scored["landmark_model"],
+            scored["landmark_train"],
+            listings,
+            DECISION,
+            lm_population=population,
+        ).iloc[0]
+        full = scored["extra"].loc[cve_id]
+        assert extra["lm_percentile_30"] == pytest.approx(full["lm_percentile_30"], abs=1e-12)
+        assert extra["first_poc_date"] == full["first_poc_date"]

@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { ExposureSection } from '@/exposure/ExposureSection'
 import { useComponentCDetails } from '@/exposure/data'
 import { TimingSection } from '@/timing/TimingSection'
+import { TimingSignalCard } from '@/timing/TimingSignalCard'
 import type { QueueItem } from './types'
 
 type CveDetailProps = {
@@ -120,7 +121,7 @@ function FactsView({ facts, candidate }: { facts: VulnerabilityFacts; candidate:
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           <SignalCard title="Provisional risk score · rank" value={candidate.risk_score} note={`Rank ${candidate.model_rank} · ${candidate.signals_used ?? '—'} of 5 signals used`} />
           <SignalCard title="Text signal (A)" value={candidate.score_a} status={candidate.status_a} reason={candidate.reason_a} />
-          <SignalCard title="Exploit timing (B)" value={candidate.score_b} status={candidate.status_b} reason={candidate.reason_b} />
+          <TimingSignalCard cveId={candidate.cve_id} score={candidate.score_b} status={candidate.status_b} reason={candidate.reason_b} />
           <SignalCard title="Structural signal · ranking input" value={candidate.status_c && candidate.status_c !== 'available' ? null : candidate.score_c} status={candidate.status_c} reason={candidate.reason_c} note="Preserved from D's ranking. Source model version is not exposed by this ranking API; see the artifact-backed panel separately." />
           <SignalCard title={`CVSS${facts.cvss_version ? ` ${facts.cvss_version}` : ''}`} value={facts.cvss_base_score} digits={1} note={facts.cvss_vector ? `Vector: ${facts.cvss_vector}` : 'CVSS vector unavailable'} />
           <SignalCard title="EPSS" value={candidate.epss_score} note={candidate.epss_date ? `Snapshot: ${candidate.epss_date}` : 'Exploit prediction score'} />
